@@ -1,0 +1,5 @@
+/build/
+/dist/
+/signing/*.key
+/signing/author.crt
+/tools/bin/

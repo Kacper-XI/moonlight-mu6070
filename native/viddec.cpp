@@ -1,0 +1,644 @@
+// Two ways of getting H.264 onto the panel:
+//
+//  "gl"     pp::VideoDecoder (hardware) -> texture -> GL quad composited with the page.
+//           Known to work on 2017 Tizen 3.0 sets. The page is composited at 1080p, so there is
+//           nothing to gain from streaming above 1080p this way.
+//
+//  "plane"  Samsung's NaCl Player in low latency mode -> the TV's own video plane under the page.
+//           Skips the GL compositor and can show real 4K, but Samsung only guarantees the player's
+//           *default* mode on every model, hence opt-in.
+#include "moonlight.hpp"
+#include "stats.hpp"
+
+#include "ppapi/lib/gl/gles2/gl2ext_ppapi.h"
+
+#include "nacl_player/es_data_source.h"
+#include "nacl_player/media_player.h"
+
+#include <h264_stream.h>
+
+#include <memory>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#define INITIAL_DECODE_BUFFER_LEN (256 * 1024)
+#define SPS_EXTRA_BYTES 32
+
+#define HW_DECODER_INIT_ATTEMPTS 15
+#define HW_DECODER_RETRY_DELAY_MS 200
+
+// The TV rejects streams that claim a higher level than its FHD decoder, even when it can decode
+// them. 4.2 covers 1080p60.
+#define MAX_SPS_LEVEL 42
+
+namespace NaClPlayer = Samsung::NaClPlayer;
+
+static unsigned char* s_DecodeBuffer;
+static unsigned int s_DecodeBufferLength;
+static GLenum s_LastTextureTarget;
+static GLuint s_LastTextureId;
+static bool s_FirstFrameDisplayed;
+static bool s_LoggedDecodeError;
+
+static std::unique_ptr<NaClPlayer::MediaPlayer> s_Player;
+static std::unique_ptr<NaClPlayer::ESDataSource> s_PlayerDataSource;
+static std::unique_ptr<NaClPlayer::VideoElementaryStream> s_PlayerStream;
+static bool s_PlayerAttached;
+static uint64_t s_PlayerStartMs;
+static double s_LastPacketPts;
+
+// Runs a function on another thread and waits for it. Never call this from the main thread.
+class Waiter {
+    public:
+        Waiter() : m_Done(false), m_Result(0) {
+            pthread_mutex_init(&m_Mutex, NULL);
+            pthread_cond_init(&m_Cond, NULL);
+        }
+        ~Waiter() {
+            pthread_cond_destroy(&m_Cond);
+            pthread_mutex_destroy(&m_Mutex);
+        }
+        void Signal(int result) {
+            pthread_mutex_lock(&m_Mutex);
+            m_Result = result;
+            m_Done = true;
+            pthread_cond_signal(&m_Cond);
+            pthread_mutex_unlock(&m_Mutex);
+        }
+        int Wait() {
+            pthread_mutex_lock(&m_Mutex);
+            while (!m_Done) {
+                pthread_cond_wait(&m_Cond, &m_Mutex);
+            }
+            pthread_mutex_unlock(&m_Mutex);
+            return m_Result;
+        }
+
+    private:
+        pthread_mutex_t m_Mutex;
+        pthread_cond_t m_Cond;
+        bool m_Done;
+        int m_Result;
+};
+
+// ---------------------------------------------------------------------------------------------
+// Video plane renderer
+
+struct PlayerWork {
+    bool setup;
+    int width, height, fps;
+    Waiter waiter;
+};
+
+static void DestroyPlayer() {
+    if (s_PlayerAttached) {
+        s_Player->Stop();
+        s_PlayerAttached = false;
+    }
+
+    // AttachDataSource() has no counterpart. Destroying the source and player releases it.
+    s_PlayerStream.reset();
+    s_PlayerDataSource.reset();
+    s_Player.reset();
+}
+
+static int CreatePlayer(int width, int height, int fps) {
+    s_Player.reset(new NaClPlayer::MediaPlayer(NaClPlayer::MediaPlayer::BindPlayerToDisplay,
+                                               NaClPlayer::MediaPlayer::MediaPlayerModeLowLatency));
+    if (!s_Player->IsValid()) {
+        MoonlightInstance::ClLogMessage("Video plane: low latency player is not supported by this TV");
+        return -1;
+    }
+
+    s_PlayerDataSource.reset(new NaClPlayer::ESDataSource());
+    s_PlayerStream.reset(new NaClPlayer::VideoElementaryStream());
+
+    int32_t err = s_PlayerDataSource->AddStream<NaClPlayer::VideoElementaryStream>(*s_PlayerStream, nullptr);
+    if (err == NaClPlayer::ErrorCodes::Success) {
+        s_PlayerStream->SetVideoCodecType(NaClPlayer::VIDEOCODEC_TYPE_H264);
+        s_PlayerStream->SetVideoCodecProfile(NaClPlayer::VIDEOCODEC_PROFILE_H264_HIGH);
+        s_PlayerStream->SetVideoFrameFormat(NaClPlayer::VIDEOFRAME_FORMAT_I420);
+        s_PlayerStream->SetVideoFrameSize(NaClPlayer::Size(width, height));
+        s_PlayerStream->SetFrameRate(NaClPlayer::Rational(fps, 1));
+        err = s_PlayerStream->InitializeDone();
+    }
+    if (err == NaClPlayer::ErrorCodes::Success) {
+        err = s_Player->AttachDataSource(*s_PlayerDataSource);
+        s_PlayerAttached = err == NaClPlayer::ErrorCodes::Success;
+    }
+    if (err == NaClPlayer::ErrorCodes::Success) {
+        err = s_Player->Play();
+    }
+    if (err != NaClPlayer::ErrorCodes::Success) {
+        MoonlightInstance::ClLogMessage("Video plane: player setup failed: %d", err);
+        return -1;
+    }
+
+    s_PlayerStartMs = LiGetMillis();
+    s_LastPacketPts = -1.0;
+    return 0;
+}
+
+static void PlayerThreadCallback(void* userData, int32_t result) {
+    PlayerWork* work = (PlayerWork*)userData;
+    int err = -1;
+    if (result == PP_OK && work->setup) {
+        err = CreatePlayer(work->width, work->height, work->fps);
+    }
+    if (err != 0) {
+        DestroyPlayer();
+    }
+    work->waiter.Signal(err);
+}
+
+static int RunOnPlayerThread(pp::SimpleThread* thread, bool setup, int width, int height, int fps) {
+    PlayerWork work;
+    work.setup = setup;
+    work.width = width;
+    work.height = height;
+    work.fps = fps;
+    if (thread->message_loop().PostWork(pp::CompletionCallback(&PlayerThreadCallback, &work)) != PP_OK) {
+        return -1;
+    }
+    return work.waiter.Wait();
+}
+
+static int SubmitToPlayer(PDECODE_UNIT decodeUnit, unsigned int length) {
+    // Timestamps live in the player's running time, which started at Play(). Stamping frames
+    // with "now" means they are never considered late (and dropped) nor early (and held back).
+    double pts = (LiGetMillis() - s_PlayerStartMs) / 1000.0;
+    if (pts <= s_LastPacketPts) {
+        pts = s_LastPacketPts + 0.001;
+    }
+    s_LastPacketPts = pts;
+
+    NaClPlayer::ESPacket packet;
+    packet.pts = pts;
+    packet.dts = pts;
+    packet.duration = 0;
+    packet.is_key_frame = decodeUnit->frameType == FRAME_TYPE_IDR;
+    packet.size = length;
+    packet.buffer = s_DecodeBuffer;
+
+    const int32_t err = s_PlayerStream->AppendPacket(packet);
+    if (err != NaClPlayer::ErrorCodes::Success) {
+        if (!s_LoggedDecodeError) {
+            MoonlightInstance::ClLogMessage("Video plane: AppendPacket failed: %d", err);
+            s_LoggedDecodeError = true;
+        }
+        return DR_NEED_IDR;
+    }
+
+    if (!s_FirstFrameDisplayed) {
+        s_FirstFrameDisplayed = true;
+        g_Instance->PostMessage(pp::Var("displayVideo"));
+    }
+    return DR_OK;
+}
+
+// ---------------------------------------------------------------------------------------------
+// GL renderer
+
+static void IgnoreResult(void*, int32_t) {}
+
+static const char k_VertexShader[] =
+    "varying vec2 v_texCoord;            \n"
+    "attribute vec4 a_position;          \n"
+    "attribute vec2 a_texCoord;          \n"
+    "uniform vec2 v_scale;               \n"
+    "void main()                         \n"
+    "{                                   \n"
+    "    v_texCoord = v_scale * a_texCoord; \n"
+    "    gl_Position = a_position;       \n"
+    "}";
+
+static const char k_FragmentShader2D[] =
+    "precision mediump float;            \n"
+    "varying vec2 v_texCoord;            \n"
+    "uniform sampler2D s_texture;        \n"
+    "void main()                         \n"
+    "{"
+    "    gl_FragColor = texture2D(s_texture, v_texCoord); \n"
+    "}";
+
+static const char k_FragmentShaderRectangle[] =
+    "#extension GL_ARB_texture_rectangle : require\n"
+    "precision mediump float;            \n"
+    "varying vec2 v_texCoord;            \n"
+    "uniform sampler2DRect s_texture;    \n"
+    "void main()                         \n"
+    "{"
+    "    gl_FragColor = texture2DRect(s_texture, v_texCoord).rgba; \n"
+    "}";
+
+static const char k_FragmentShaderExternal[] =
+    "#extension GL_OES_EGL_image_external : require\n"
+    "precision mediump float;            \n"
+    "varying vec2 v_texCoord;            \n"
+    "uniform samplerExternalOES s_texture; \n"
+    "void main()                         \n"
+    "{"
+    "    gl_FragColor = texture2D(s_texture, v_texCoord); \n"
+    "}";
+
+void MoonlightInstance::DidChangeFocus(bool gotFocus) {
+    // Request an IDR frame to dump the frame queue that may have built up from the GL pipeline
+    // being stalled.
+    if (gotFocus && m_Running) {
+        LiRequestIdrFrame();
+    }
+}
+
+void MoonlightInstance::DidChangeView(const pp::View& view) {
+    m_PluginRect = view.GetRect();
+}
+
+bool MoonlightInstance::InitializeRenderingSurface(int width, int height) {
+    if (!glInitializePPAPI(pp::Module::Get()->get_browser_interface())) {
+        ClDisplayMessage("Unable to initialize OpenGL");
+        return false;
+    }
+
+    const int32_t contextAttributes[] = {
+        PP_GRAPHICS3DATTRIB_ALPHA_SIZE,     0,
+        PP_GRAPHICS3DATTRIB_BLUE_SIZE,      8,
+        PP_GRAPHICS3DATTRIB_GREEN_SIZE,     8,
+        PP_GRAPHICS3DATTRIB_RED_SIZE,       8,
+        PP_GRAPHICS3DATTRIB_DEPTH_SIZE,     0,
+        PP_GRAPHICS3DATTRIB_STENCIL_SIZE,   0,
+        PP_GRAPHICS3DATTRIB_SAMPLES,        0,
+        PP_GRAPHICS3DATTRIB_SAMPLE_BUFFERS, 0,
+        PP_GRAPHICS3DATTRIB_WIDTH,          width,
+        PP_GRAPHICS3DATTRIB_HEIGHT,         height,
+        PP_GRAPHICS3DATTRIB_NONE
+    };
+    m_Graphics3D = pp::Graphics3D(this, contextAttributes);
+    if (m_Graphics3D.is_null()) {
+        ClDisplayMessage("Unable to create OpenGL context");
+        return false;
+    }
+
+    const int32_t swapBehaviorAttribute[] = {
+        PP_GRAPHICS3DATTRIB_SWAP_BEHAVIOR, PP_GRAPHICS3DATTRIB_BUFFER_DESTROYED,
+        PP_GRAPHICS3DATTRIB_NONE
+    };
+    m_Graphics3D.SetAttribs(swapBehaviorAttribute);
+
+    if (!BindGraphics(m_Graphics3D)) {
+        ClDisplayMessage("Unable to bind OpenGL context");
+        m_Graphics3D = pp::Graphics3D();
+        return false;
+    }
+
+    glSetCurrentContextPPAPI(m_Graphics3D.pp_resource());
+
+    glDisable(GL_DITHER);
+    glViewport(0, 0, width, height);
+    glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+
+    static const float k_Vertices[] = {
+        -1, -1, -1, 1, 1, -1, 1, 1,  // Position coordinates.
+        0,  1,  0,  0, 1, 1,  1, 0,  // Texture coordinates.
+    };
+    GLuint buffer;
+    glGenBuffers(1, &buffer);
+    glBindBuffer(GL_ARRAY_BUFFER, buffer);
+    glBufferData(GL_ARRAY_BUFFER, sizeof(k_Vertices), k_Vertices, GL_STATIC_DRAW);
+
+    m_HasNextPicture = false;
+    m_IsPainting = false;
+    s_LastTextureTarget = 0;
+    s_LastTextureId = 0;
+
+    // The main thread can't block, so don't wait for this one
+    m_Graphics3D.SwapBuffers(pp::CompletionCallback(&IgnoreResult, NULL));
+    return true;
+}
+
+void MoonlightInstance::ReleaseRenderingSurface() {
+    if (m_Graphics3D.is_null()) {
+        return;
+    }
+
+    // The programs and buffers die with the context
+    m_Texture2DShader = Shader();
+    m_RectangleArbShader = Shader();
+    m_ExternalOesShader = Shader();
+
+    glSetCurrentContextPPAPI(0);
+    BindGraphics(pp::Graphics3D());
+    m_Graphics3D = pp::Graphics3D();
+}
+
+// Must run on the main thread: that is where the GL context is current and where the decoder's
+// picture callbacks and the paint callbacks run. Tearing down anywhere else races with them.
+void MoonlightInstance::DestroyDecoder(int32_t result, void* waiter) {
+    delete m_VideoDecoder;
+    m_VideoDecoder = NULL;
+    m_HasNextPicture = false;
+    m_IsPainting = false;
+    ReleaseRenderingSurface();
+    ((Waiter*)waiter)->Signal(0);
+}
+
+void MoonlightInstance::DispatchGetPicture(int32_t unused) {
+    if (m_VideoDecoder != NULL) {
+        m_VideoDecoder->GetPicture(
+            m_CallbackFactory.NewCallbackWithOutput(&MoonlightInstance::PictureReady));
+    }
+}
+
+void MoonlightInstance::PictureReady(int32_t result, PP_VideoPicture picture) {
+    if (result != PP_OK || m_VideoDecoder == NULL) {
+        return;
+    }
+
+    // Decode IDs are the low 32 bits of the submission time
+    stats::OnFrameDecoded((uint32_t)LiGetMillis() - picture.decode_id);
+
+    // Latest frame wins: drop a picture that the renderer hasn't gotten around to
+    if (m_HasNextPicture) {
+        m_VideoDecoder->RecyclePicture(m_NextPicture);
+        stats::OnFrameSkipped();
+    }
+    m_NextPicture = picture;
+    m_HasNextPicture = true;
+
+    DispatchGetPicture(0);
+
+    if (!m_IsPainting) {
+        PaintPicture();
+    }
+}
+
+void MoonlightInstance::PaintPicture() {
+    m_CurrentPicture = m_NextPicture;
+    m_HasNextPicture = false;
+
+    Shader* shader;
+    const char* fragmentShader;
+    float scaleX = 1.0f, scaleY = 1.0f;
+    switch (m_CurrentPicture.texture_target) {
+        case GL_TEXTURE_2D:
+            shader = &m_Texture2DShader;
+            fragmentShader = k_FragmentShader2D;
+            break;
+        case GL_TEXTURE_RECTANGLE_ARB:
+            shader = &m_RectangleArbShader;
+            fragmentShader = k_FragmentShaderRectangle;
+            scaleX = m_CurrentPicture.texture_size.width;
+            scaleY = m_CurrentPicture.texture_size.height;
+            break;
+        case GL_TEXTURE_EXTERNAL_OES:
+            shader = &m_ExternalOesShader;
+            fragmentShader = k_FragmentShaderExternal;
+            break;
+        default:
+            // Recycle bogus pictures immediately
+            m_VideoDecoder->RecyclePicture(m_CurrentPicture);
+            return;
+    }
+
+    m_IsPainting = true;
+
+    // Only touch GL state that changed since the last picture
+    const bool targetChanged = m_CurrentPicture.texture_target != s_LastTextureTarget;
+    if (targetChanged) {
+        if (!shader->program) {
+            *shader = CreateProgram(k_VertexShader, fragmentShader);
+        }
+        glUseProgram(shader->program);
+        glUniform2f(shader->texcoord_scale_location, scaleX, scaleY);
+        glActiveTexture(GL_TEXTURE0);
+        s_LastTextureTarget = m_CurrentPicture.texture_target;
+    }
+    if (targetChanged || m_CurrentPicture.texture_id != s_LastTextureId) {
+        glBindTexture(m_CurrentPicture.texture_target, m_CurrentPicture.texture_id);
+        s_LastTextureId = m_CurrentPicture.texture_id;
+    }
+
+    // The quad covers everything, but clearing tells tile based GPUs (like this TV's Mali) that
+    // they don't have to load the previous contents.
+    glClear(GL_COLOR_BUFFER_BIT);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+
+    m_Graphics3D.SwapBuffers(m_CallbackFactory.NewCallback(&MoonlightInstance::PaintFinished));
+}
+
+void MoonlightInstance::PaintFinished(int32_t result) {
+    m_IsPainting = false;
+
+    // Aborted because the stream is being torn down
+    if (result != PP_OK || m_VideoDecoder == NULL) {
+        return;
+    }
+
+    stats::OnFrameRendered();
+    if (!s_FirstFrameDisplayed) {
+        s_FirstFrameDisplayed = true;
+        PostMessage(pp::Var("displayVideo"));
+    }
+
+    m_VideoDecoder->RecyclePicture(m_CurrentPicture);
+
+    if (m_HasNextPicture) {
+        PaintPicture();
+    }
+}
+
+void MoonlightInstance::CreateShader(GLuint program, GLenum type, const char* source, int size) {
+    GLuint shader = glCreateShader(type);
+    glShaderSource(shader, 1, &source, &size);
+    glCompileShader(shader);
+    glAttachShader(program, shader);
+    glDeleteShader(shader);
+}
+
+Shader MoonlightInstance::CreateProgram(const char* vertexShader, const char* fragmentShader) {
+    Shader shader;
+
+    shader.program = glCreateProgram();
+    CreateShader(shader.program, GL_VERTEX_SHADER, vertexShader, strlen(vertexShader));
+    CreateShader(shader.program, GL_FRAGMENT_SHADER, fragmentShader, strlen(fragmentShader));
+    glLinkProgram(shader.program);
+    glUseProgram(shader.program);
+
+    glUniform1i(glGetUniformLocation(shader.program, "s_texture"), 0);
+    shader.texcoord_scale_location = glGetUniformLocation(shader.program, "v_scale");
+
+    GLint positionLocation = glGetAttribLocation(shader.program, "a_position");
+    GLint texCoordLocation = glGetAttribLocation(shader.program, "a_texCoord");
+    glEnableVertexAttribArray(positionLocation);
+    glVertexAttribPointer(positionLocation, 2, GL_FLOAT, GL_FALSE, 0, 0);
+    glEnableVertexAttribArray(texCoordLocation);
+    glVertexAttribPointer(texCoordLocation, 2, GL_FLOAT, GL_FALSE, 0, static_cast<float*>(0) + 8);
+    return shader;
+}
+
+// ---------------------------------------------------------------------------------------------
+// moonlight-common-c decoder callbacks
+
+static void FreeDecodeBuffer() {
+    free(s_DecodeBuffer);
+    s_DecodeBuffer = NULL;
+    s_DecodeBufferLength = 0;
+}
+
+int MoonlightInstance::VidDecSetup(int videoFormat, int width, int height, int redrawRate, void* context, int drFlags) {
+    s_FirstFrameDisplayed = false;
+    s_LoggedDecodeError = false;
+
+    s_DecodeBufferLength = INITIAL_DECODE_BUFFER_LEN;
+    s_DecodeBuffer = (unsigned char*)malloc(s_DecodeBufferLength);
+    if (s_DecodeBuffer == NULL) {
+        return -1;
+    }
+
+    if (g_Instance->m_UseVideoPlane) {
+        if (RunOnPlayerThread(g_Instance->m_PlayerThread, true, width, height, redrawRate) != 0) {
+            FreeDecodeBuffer();
+            g_Instance->PostMessage(pp::Var("planeUnsupported"));
+            return -1;
+        }
+        g_Instance->PostMessage(pp::Var("planeActive"));
+        return 0;
+    }
+
+    // The TV has a single hardware decoder and the previous owner (another app's video, or our
+    // own last stream) gives it up asynchronously, so be patient. There is no CPU fallback: the
+    // TV's CPU can't keep up with even 720p.
+    int32_t err = PP_ERROR_FAILED;
+    for (int attempt = 0; attempt < HW_DECODER_INIT_ATTEMPTS; attempt++) {
+        g_Instance->m_VideoDecoder = new pp::VideoDecoder(g_Instance);
+        err = g_Instance->m_VideoDecoder->Initialize(g_Instance->m_Graphics3D, PP_VIDEOPROFILE_H264HIGH,
+#ifdef MOONLIGHT_DIAG
+                                                     // The desktop test rig has no hardware H.264
+                                                     PP_HARDWAREACCELERATION_WITHFALLBACK,
+#else
+                                                     PP_HARDWAREACCELERATION_ONLY,
+#endif
+                                                     0, pp::BlockUntilComplete());
+        if (err == PP_OK) {
+            break;
+        }
+
+        delete g_Instance->m_VideoDecoder;
+        g_Instance->m_VideoDecoder = NULL;
+        if (err != PP_ERROR_NOTSUPPORTED && err != PP_ERROR_RESOURCE_FAILED) {
+            break;
+        }
+        usleep(HW_DECODER_RETRY_DELAY_MS * 1000);
+    }
+
+    if (err != PP_OK) {
+        FreeDecodeBuffer();
+        ClLogMessage("Hardware decoder init failed: %d", err);
+        g_Instance->PostMessage(pp::Var("decoderUnavailable: " + std::to_string(err)));
+        return -1;
+    }
+
+    pp::Module::Get()->core()->CallOnMainThread(0,
+        g_Instance->m_CallbackFactory.NewCallback(&MoonlightInstance::DispatchGetPicture));
+    return 0;
+}
+
+void MoonlightInstance::VidDecCleanup(void) {
+    if (g_Instance->m_UseVideoPlane) {
+        RunOnPlayerThread(g_Instance->m_PlayerThread, false, 0, 0, 0);
+    } else {
+        Waiter waiter;
+        pp::Module::Get()->core()->CallOnMainThread(0,
+            g_Instance->m_CallbackFactory.NewCallback(&MoonlightInstance::DestroyDecoder, (void*)&waiter));
+        waiter.Wait();
+    }
+    FreeDecodeBuffer();
+}
+
+static void WriteSpsNalu(PLENTRY nalu, unsigned char* outBuffer, unsigned int* offset) {
+    const int startLen = nalu->data[2] == 0x01 ? 3 : 4;
+    h264_stream_t* stream = h264_new();
+
+    read_nal_unit(stream, (unsigned char*)&nalu->data[startLen], nalu->length - startLen);
+
+    if (stream->sps->level_idc > MAX_SPS_LEVEL && !g_Instance->UsesVideoPlane()) {
+        stream->sps->level_idc = MAX_SPS_LEVEL;
+    }
+
+    // Declare that frames are never reordered and that only one needs to be buffered. Without
+    // these restrictions the decoder has to assume the worst case for the level and sits on
+    // several frames before it outputs the first one, which is pure added latency.
+    stream->sps->num_ref_frames = 1;
+    stream->sps->vui_parameters_present_flag = 1;
+    if (!stream->sps->vui.bitstream_restriction_flag) {
+        stream->sps->vui.bitstream_restriction_flag = 1;
+        stream->sps->vui.motion_vectors_over_pic_boundaries_flag = 1;
+        stream->sps->vui.max_bytes_per_pic_denom = 2;
+        stream->sps->vui.max_bits_per_mb_denom = 1;
+        stream->sps->vui.log2_max_mv_length_horizontal = 16;
+        stream->sps->vui.log2_max_mv_length_vertical = 16;
+    }
+    stream->sps->vui.num_reorder_frames = 0;
+    stream->sps->vui.max_dec_frame_buffering = 1;
+
+    // Copy the Annex B prefix over from the original SPS
+    memcpy(&outBuffer[*offset], nalu->data, startLen);
+    *offset += startLen;
+
+    *offset += write_nal_unit(stream, &outBuffer[*offset], nalu->length + SPS_EXTRA_BYTES - startLen);
+    h264_free(stream);
+}
+
+int MoonlightInstance::VidDecSubmitDecodeUnit(PDECODE_UNIT decodeUnit) {
+    unsigned int totalLength = decodeUnit->fullLength;
+    if (decodeUnit->frameType == FRAME_TYPE_IDR) {
+        totalLength += SPS_EXTRA_BYTES;
+    }
+
+    if (totalLength > s_DecodeBufferLength) {
+        unsigned char* bigger = (unsigned char*)realloc(s_DecodeBuffer, totalLength);
+        if (bigger == NULL) {
+            return DR_NEED_IDR;
+        }
+        s_DecodeBuffer = bigger;
+        s_DecodeBufferLength = totalLength;
+    }
+
+    unsigned int offset = 0;
+    for (PLENTRY entry = decodeUnit->bufferList; entry != NULL; entry = entry->next) {
+        if (entry->bufferType == BUFFER_TYPE_SPS) {
+            WriteSpsNalu(entry, s_DecodeBuffer, &offset);
+        } else {
+            memcpy(&s_DecodeBuffer[offset], entry->data, entry->length);
+            offset += entry->length;
+        }
+    }
+
+    stats::OnFrameReceived(decodeUnit->frameNumber, decodeUnit->fullLength, decodeUnit->frameHostProcessingLatency,
+                           (uint32_t)(decodeUnit->enqueueTimeMs - decodeUnit->receiveTimeMs));
+
+    if (g_Instance->m_UseVideoPlane) {
+        return SubmitToPlayer(decodeUnit, offset);
+    }
+
+    const int32_t err = g_Instance->m_VideoDecoder->Decode((uint32_t)LiGetMillis(), offset, s_DecodeBuffer,
+                                                           pp::BlockUntilComplete());
+    if (err != PP_OK) {
+        if (!s_LoggedDecodeError) {
+            ClLogMessage("Decode failed: %d", err);
+            s_LoggedDecodeError = true;
+        }
+        return DR_NEED_IDR;
+    }
+    return DR_OK;
+}
+
+DECODER_RENDERER_CALLBACKS MoonlightInstance::s_DrCallbacks = {
+    .setup = MoonlightInstance::VidDecSetup,
+    .start = NULL,
+    .stop = NULL,
+    .cleanup = MoonlightInstance::VidDecCleanup,
+    .submitDecodeUnit = MoonlightInstance::VidDecSubmitDecodeUnit,
+    .capabilities = CAPABILITY_SLICES_PER_FRAME(4)
+};

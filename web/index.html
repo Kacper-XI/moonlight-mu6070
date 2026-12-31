@@ -1,0 +1,79 @@
+<!doctype html>
+<html>
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=1920">
+    <title>Moonlight</title>
+    <link rel="stylesheet" href="css/app.css">
+    <script src="$WEBAPIS/webapis/webapis.js"></script>
+</head>
+<body>
+    <div id="stage"></div>
+
+    <div id="ui">
+        <section id="screen-hosts" class="screen">
+            <header>
+                <img src="icon.png" alt="">
+                <h1>Moonlight</h1>
+                <div id="scan-status" class="hint"></div>
+            </header>
+            <div class="subtitle">Choose a PC</div>
+            <div id="host-list" class="cards"></div>
+            <footer>
+                <button id="btn-add" class="focusable">Add PC by address</button>
+                <button id="btn-scan" class="focusable">Search again</button>
+                <button id="btn-settings" class="focusable">Settings</button>
+            </footer>
+        </section>
+
+        <section id="screen-apps" class="screen">
+            <header>
+                <img src="icon.png" alt="">
+                <h1 id="apps-title"></h1>
+            </header>
+            <div id="apps-subtitle" class="subtitle"></div>
+            <div id="app-viewport"><div id="app-list"></div></div>
+        </section>
+
+        <section id="screen-settings" class="screen">
+            <header>
+                <img src="icon.png" alt="">
+                <h1>Settings</h1>
+            </header>
+            <div class="subtitle">Up and down to move, left and right to change, Back when done</div>
+            <div id="settings-list"></div>
+            <div id="settings-help" class="hint"></div>
+            <div id="settings-about" class="hint"></div>
+        </section>
+    </div>
+
+    <div id="loading">
+        <div class="spinner"></div>
+        <div id="loading-text"></div>
+        <div id="loading-detail" class="hint"></div>
+    </div>
+
+    <pre id="stats"></pre>
+    <div id="network-warning">Slow connection to PC</div>
+    <div id="stream-menu">
+        <div class="subtitle" id="stream-menu-title"></div>
+        <button class="focusable" data-action="resume">Continue playing</button>
+        <button class="focusable" data-action="stats">Show statistics</button>
+        <button class="focusable" data-action="escape">Press Esc on the PC</button>
+        <button class="focusable" data-action="disconnect">Disconnect, keep the game running</button>
+        <button class="focusable" data-action="quit">Quit the game</button>
+    </div>
+
+    <div id="dialogs"></div>
+    <div id="toast"></div>
+
+    <script src="js/util.js"></script>
+    <script src="js/tv.js"></script>
+    <script src="js/native.js"></script>
+    <script src="js/nav.js"></script>
+    <script src="js/host.js"></script>
+    <script src="js/settings.js"></script>
+    <script src="js/stream.js"></script>
+    <script src="js/app.js"></script>
+</body>
+</html>
