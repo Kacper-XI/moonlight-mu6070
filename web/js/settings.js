@@ -14,12 +14,13 @@
         resolution: '1920x1080',
         fps: 60,
         bitrate: 20,
-        renderer: 'gl',
+        renderer: 'compositor',
         lowLatency: true,
         hostAudio: false,
         optimize: false,
         mouse: 'pointer',
-        stats: false
+        stats: false,
+        revision: 2
     };
 
     function preset() {
@@ -59,9 +60,9 @@
           }),
           help: 'Changing resolution or frame rate resets this to a sensible value. Lower it if the picture stutters, especially on Wi-Fi.' },
         { key: 'renderer', label: 'Video path', presetBitrate: true,
-          options: [{ value: 'gl', label: 'Standard' }, { value: 'compositor', label: 'Fast (experimental)' },
+          options: [{ value: 'compositor', label: 'Fast' }, { value: 'gl', label: 'Standard' },
               { value: 'plane', label: 'Direct (experimental)' }],
-          help: 'Fast skips a drawing step. Direct uses the TV\u2019s own video player. If your TV can\u2019t do one of them, Moonlight switches back to Standard. Pick Standard yourself if the picture looks wrong.' },
+          help: 'Fast is the only one that reaches 60 fps on the MU6070. Try Standard if the picture looks wrong. Direct uses the TV\u2019s own video player, which the MU6070 doesn\u2019t offer to apps.' },
         { key: 'lowLatency', label: 'Low-delay decoding', options: OFF_ON,
           help: 'Keeps the TV\u2019s decoder from holding frames back. Turns itself off if no picture appears.' },
         { key: 'hostAudio', label: 'Also play sound on the PC', options: OFF_ON, help: '' },
@@ -108,6 +109,9 @@
 
         load: function () {
             var saved = ML.store.get('settings', {});
+            // Up to 1.1.0, Standard was the default. It only reaches about 35 fps.
+            if (!(saved.revision >= 2) && saved.renderer === 'gl') delete saved.renderer;
+            delete saved.revision;
             Object.keys(values).forEach(function (key) {
                 if (typeof saved[key] === typeof values[key]) values[key] = saved[key];
             });

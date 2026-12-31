@@ -211,9 +211,9 @@
     });
     // Falling back: the stream ends, and finish() starts it again with one setting changed
     var notice = null;     // Explains that once the picture is there
-    function useStandard(message) {
+    function useRenderer(renderer, message) {
         return function () {
-            ML.settings.values.renderer = 'gl';
+            ML.settings.values.renderer = renderer;
             notice = message;
         };
     }
@@ -230,13 +230,13 @@
 
     ML.native.on('planeUnsupported', function (code) {
         if (!current) return;
-        current.fallback = useStandard('This TV doesn\u2019t support the direct video path (' +
-            (code === '0' ? 'no low-latency player' : 'error ' + code) + '). Switched to Standard.');
+        current.fallback = useRenderer('compositor', 'This TV doesn\u2019t support the direct video path (' +
+            (code === '0' ? 'no low-latency player' : 'error ' + code) + '). Switched to Fast.');
     });
     ML.native.on('compositorUnsupported', function () {
         // The native side already carries on with the standard path
         if (current) current.renderer = 'gl';
-        useStandard('This TV doesn\u2019t support the fast video path. Switched to Standard.')();
+        useRenderer('gl', 'This TV doesn\u2019t support the fast video path. Switched to Standard.')();
         ML.settings.save();
         ML.settings.render();
     });
