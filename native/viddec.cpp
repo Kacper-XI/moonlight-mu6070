@@ -4,6 +4,10 @@
 //           Known to work on 2017 Tizen 3.0 sets. The page is composited at 1080p, so there is
 //           nothing to gain from streaming above 1080p this way.
 //
+//  "compositor"  Same decoder, but its textures go straight to the browser's compositor instead of
+//           being drawn into a GL surface first. Saves a full screen pass per frame. This is a
+//           "dev" interface, so it may be missing, in which case "gl" is used.
+//
 //  "plane"  Samsung's NaCl Player in low latency mode -> the TV's own video plane under the page.
 //           Skips the GL compositor and can show real 4K, but Samsung only guarantees the player's
 //           *default* mode on every model, hence opt-in.
@@ -11,6 +15,8 @@
 #include "stats.hpp"
 
 #include "ppapi/lib/gl/gles2/gl2ext_ppapi.h"
+
+#include "ppapi/cpp/samsung/video_decoder_samsung.h"
 
 #include "nacl_player/es_data_source.h"
 #include "nacl_player/media_player.h"
@@ -27,6 +33,8 @@
 
 #define HW_DECODER_INIT_ATTEMPTS 15
 #define HW_DECODER_RETRY_DELAY_MS 200
+// After this many attempts, stop insisting on Samsung's low latency mode
+#define HW_DECODER_LOW_LATENCY_ATTEMPTS 10
 
 // The TV rejects streams that claim a higher level than its FHD decoder, even when it can decode
 // them. 4.2 covers 1080p60.
@@ -40,6 +48,10 @@ static GLenum s_LastTextureTarget;
 static GLuint s_LastTextureId;
 static bool s_FirstFrameDisplayed;
 static bool s_LoggedDecodeError;
+static bool s_LoggedCompositorError;
+static uint64_t s_PaintStartMs;
+
+static bool s_LowLatencyModeRejected;
 
 static std::unique_ptr<NaClPlayer::MediaPlayer> s_Player;
 static std::unique_ptr<NaClPlayer::ESDataSource> s_PlayerDataSource;
@@ -47,6 +59,7 @@ static std::unique_ptr<NaClPlayer::VideoElementaryStream> s_PlayerStream;
 static bool s_PlayerAttached;
 static uint64_t s_PlayerStartMs;
 static double s_LastPacketPts;
+static int32_t s_PlayerError;  // 0: this TV has no low latency player mode
 
 // Runs a function on another thread and waits for it. Never call this from the main thread.
 class Waiter {
@@ -104,6 +117,7 @@ static void DestroyPlayer() {
 }
 
 static int CreatePlayer(int width, int height, int fps) {
+    s_PlayerError = 0;
     s_Player.reset(new NaClPlayer::MediaPlayer(NaClPlayer::MediaPlayer::BindPlayerToDisplay,
                                                NaClPlayer::MediaPlayer::MediaPlayerModeLowLatency));
     if (!s_Player->IsValid()) {
@@ -132,6 +146,7 @@ static int CreatePlayer(int width, int height, int fps) {
     }
     if (err != NaClPlayer::ErrorCodes::Success) {
         MoonlightInstance::ClLogMessage("Video plane: player setup failed: %d", err);
+        s_PlayerError = err;
         return -1;
     }
 
@@ -198,7 +213,13 @@ static int SubmitToPlayer(PDECODE_UNIT decodeUnit, unsigned int length) {
 }
 
 // ---------------------------------------------------------------------------------------------
-// GL renderer
+// GL and compositor renderers
+
+#ifdef MOONLIGHT_DIAG
+#define PAINT_FINISHED DelayedPaintFinished
+#else
+#define PAINT_FINISHED PaintFinished
+#endif
 
 static void IgnoreResult(void*, int32_t) {}
 
@@ -279,6 +300,28 @@ bool MoonlightInstance::InitializeRenderingSurface(int width, int height) {
         return false;
     }
 
+    m_HasNextPicture = false;
+    m_IsPainting = false;
+    s_LastTextureTarget = 0;
+    s_LastTextureId = 0;
+
+    if (m_UseCompositor) {
+        m_Compositor = pp::Compositor(this);
+        if (!m_Compositor.is_null() && BindGraphics(m_Compositor)) {
+            // The GL context only lends its textures
+            m_CompositorLayer = m_Compositor.AddLayer();
+
+            // The compositor expects textures the way GL draws them, bottom row first. Decoded
+            // pictures start at the top, so mirror the layer (around its center).
+            static const float k_FlipVertically[16] = { 1, 0, 0, 0,  0, -1, 0, 0,  0, 0, 1, 0,  0, 0, 0, 1 };
+            m_CompositorLayer.SetTransform(k_FlipVertically);
+            return true;
+        }
+        m_Compositor = pp::Compositor();
+        m_UseCompositor = false;
+        PostMessage(pp::Var("compositorUnsupported"));
+    }
+
     const int32_t swapBehaviorAttribute[] = {
         PP_GRAPHICS3DATTRIB_SWAP_BEHAVIOR, PP_GRAPHICS3DATTRIB_BUFFER_DESTROYED,
         PP_GRAPHICS3DATTRIB_NONE
@@ -307,11 +350,6 @@ bool MoonlightInstance::InitializeRenderingSurface(int width, int height) {
     glBindBuffer(GL_ARRAY_BUFFER, buffer);
     glBufferData(GL_ARRAY_BUFFER, sizeof(k_Vertices), k_Vertices, GL_STATIC_DRAW);
 
-    m_HasNextPicture = false;
-    m_IsPainting = false;
-    s_LastTextureTarget = 0;
-    s_LastTextureId = 0;
-
     // The main thread can't block, so don't wait for this one
     m_Graphics3D.SwapBuffers(pp::CompletionCallback(&IgnoreResult, NULL));
     return true;
@@ -329,7 +367,12 @@ void MoonlightInstance::ReleaseRenderingSurface() {
 
     glSetCurrentContextPPAPI(0);
     BindGraphics(pp::Graphics3D());
+    m_CompositorLayer = pp::CompositorLayer();
+    m_Compositor = pp::Compositor();
     m_Graphics3D = pp::Graphics3D();
+
+    // Release callbacks may still arrive for pictures of the decoder that is gone now
+    m_PictureGeneration++;
 }
 
 // Must run on the main thread: that is where the GL context is current and where the decoder's
@@ -373,9 +416,34 @@ void MoonlightInstance::PictureReady(int32_t result, PP_VideoPicture picture) {
     }
 }
 
+void MoonlightInstance::PictureReleased(int32_t result, PP_VideoPicture picture, uint32_t generation) {
+    if (generation != m_PictureGeneration || m_VideoDecoder == NULL) {
+        return;
+    }
+    if (result != PP_OK && !s_LoggedCompositorError) {
+        ClLogMessage("Compositor: texture of type 0x%x failed: %d", picture.texture_target, result);
+        s_LoggedCompositorError = true;
+    }
+    m_VideoDecoder->RecyclePicture(picture);
+}
+
+void MoonlightInstance::PresentPicture() {
+    m_IsPainting = true;
+    m_CompositorLayer.SetTexture(
+        m_Graphics3D, m_CurrentPicture.texture_target, m_CurrentPicture.texture_id, m_PluginRect.size(),
+        m_CallbackFactory.NewCallback(&MoonlightInstance::PictureReleased, m_CurrentPicture, m_PictureGeneration));
+    m_Compositor.CommitLayers(m_CallbackFactory.NewCallback(&MoonlightInstance::PAINT_FINISHED));
+}
+
 void MoonlightInstance::PaintPicture() {
     m_CurrentPicture = m_NextPicture;
     m_HasNextPicture = false;
+    s_PaintStartMs = LiGetMillis();
+
+    if (m_UseCompositor) {
+        PresentPicture();
+        return;
+    }
 
     Shader* shader;
     const char* fragmentShader;
@@ -424,7 +492,7 @@ void MoonlightInstance::PaintPicture() {
     glClear(GL_COLOR_BUFFER_BIT);
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
 
-    m_Graphics3D.SwapBuffers(m_CallbackFactory.NewCallback(&MoonlightInstance::PaintFinished));
+    m_Graphics3D.SwapBuffers(m_CallbackFactory.NewCallback(&MoonlightInstance::PAINT_FINISHED));
 }
 
 void MoonlightInstance::PaintFinished(int32_t result) {
@@ -435,13 +503,16 @@ void MoonlightInstance::PaintFinished(int32_t result) {
         return;
     }
 
-    stats::OnFrameRendered();
+    stats::OnFrameRendered((uint32_t)(LiGetMillis() - s_PaintStartMs));
     if (!s_FirstFrameDisplayed) {
         s_FirstFrameDisplayed = true;
         PostMessage(pp::Var("displayVideo"));
     }
 
-    m_VideoDecoder->RecyclePicture(m_CurrentPicture);
+    // The compositor hands its pictures back through PictureReleased()
+    if (!m_UseCompositor) {
+        m_VideoDecoder->RecyclePicture(m_CurrentPicture);
+    }
 
     if (m_HasNextPicture) {
         PaintPicture();
@@ -486,6 +557,12 @@ static void FreeDecodeBuffer() {
     s_DecodeBufferLength = 0;
 }
 
+void MoonlightInstance::SetRenderer(const std::string& renderer, bool lowLatency) {
+    m_UseVideoPlane = renderer == "plane";
+    m_UseCompositor = renderer == "compositor";
+    m_LowLatencyDecoding = lowLatency;
+}
+
 int MoonlightInstance::VidDecSetup(int videoFormat, int width, int height, int redrawRate, void* context, int drFlags) {
     s_FirstFrameDisplayed = false;
     s_LoggedDecodeError = false;
@@ -499,7 +576,7 @@ int MoonlightInstance::VidDecSetup(int videoFormat, int width, int height, int r
     if (g_Instance->m_UseVideoPlane) {
         if (RunOnPlayerThread(g_Instance->m_PlayerThread, true, width, height, redrawRate) != 0) {
             FreeDecodeBuffer();
-            g_Instance->PostMessage(pp::Var("planeUnsupported"));
+            g_Instance->PostMessage(pp::Var("planeUnsupported: " + std::to_string(s_PlayerError)));
             return -1;
         }
         g_Instance->PostMessage(pp::Var("planeActive"));
@@ -510,8 +587,18 @@ int MoonlightInstance::VidDecSetup(int videoFormat, int width, int height, int r
     // own last stream) gives it up asynchronously, so be patient. There is no CPU fallback: the
     // TV's CPU can't keep up with even 720p.
     int32_t err = PP_ERROR_FAILED;
+    bool lowLatencyMode = false, lowLatencyFailed = false;
     for (int attempt = 0; attempt < HW_DECODER_INIT_ATTEMPTS; attempt++) {
         g_Instance->m_VideoDecoder = new pp::VideoDecoder(g_Instance);
+
+        // By default the decoder holds on to several frames before it outputs the first one
+        // (3 to 4 on the MU6070). Samsung's extension turns that off.
+        lowLatencyMode = false;
+        if (g_Instance->m_LowLatencyDecoding && !s_LowLatencyModeRejected &&
+                attempt < HW_DECODER_LOW_LATENCY_ATTEMPTS) {
+            pp::VideoDecoderSamsung samsung(*g_Instance->m_VideoDecoder);
+            lowLatencyMode = samsung.SetLatencyMode(PP_VIDEOLATENCYMODE_LOW) == PP_OK;
+        }
         err = g_Instance->m_VideoDecoder->Initialize(g_Instance->m_Graphics3D, PP_VIDEOPROFILE_H264HIGH,
 #ifdef MOONLIGHT_DIAG
                                                      // The desktop test rig has no hardware H.264
@@ -521,8 +608,10 @@ int MoonlightInstance::VidDecSetup(int videoFormat, int width, int height, int r
 #endif
                                                      0, pp::BlockUntilComplete());
         if (err == PP_OK) {
+            s_LowLatencyModeRejected = s_LowLatencyModeRejected || (lowLatencyFailed && !lowLatencyMode);
             break;
         }
+        lowLatencyFailed = lowLatencyFailed || lowLatencyMode;
 
         delete g_Instance->m_VideoDecoder;
         g_Instance->m_VideoDecoder = NULL;
@@ -538,6 +627,9 @@ int MoonlightInstance::VidDecSetup(int videoFormat, int width, int height, int r
         g_Instance->PostMessage(pp::Var("decoderUnavailable: " + std::to_string(err)));
         return -1;
     }
+
+    g_Instance->PostMessage(pp::Var(std::string("decoderMode: ") +
+        (lowLatencyMode ? "low latency" : "normal")));
 
     pp::Module::Get()->core()->CallOnMainThread(0,
         g_Instance->m_CallbackFactory.NewCallback(&MoonlightInstance::DispatchGetPicture));
@@ -625,8 +717,9 @@ int MoonlightInstance::VidDecSubmitDecodeUnit(PDECODE_UNIT decodeUnit) {
     const int32_t err = g_Instance->m_VideoDecoder->Decode((uint32_t)LiGetMillis(), offset, s_DecodeBuffer,
                                                            pp::BlockUntilComplete());
     if (err != PP_OK) {
-        if (!s_LoggedDecodeError) {
-            ClLogMessage("Decode failed: %d", err);
+        // The decoder doesn't recover from errors, so the page has to start over
+        if (!s_LoggedDecodeError && err != PP_ERROR_ABORTED) {
+            g_Instance->PostMessage(pp::Var("decoderFailed: " + std::to_string(err)));
             s_LoggedDecodeError = true;
         }
         return DR_NEED_IDR;

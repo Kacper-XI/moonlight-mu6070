@@ -1,6 +1,8 @@
 #pragma once
 
 #include "ppapi/cpp/audio.h"
+#include "ppapi/cpp/compositor.h"
+#include "ppapi/cpp/compositor_layer.h"
 #include "ppapi/cpp/graphics_3d.h"
 #include "ppapi/cpp/instance.h"
 #include "ppapi/cpp/module.h"
@@ -115,9 +117,19 @@ class MoonlightInstance : public pp::Instance, public pp::MouseLock {
         void DispatchGetPicture(int32_t unused);
         void PictureReady(int32_t result, PP_VideoPicture picture);
         void PaintPicture();
+        void PresentPicture();
+        void PictureReleased(int32_t result, PP_VideoPicture picture, uint32_t generation);
         void PaintFinished(int32_t result);
         void DestroyDecoder(int32_t result, void* waiter);
         bool UsesVideoPlane() const { return m_UseVideoPlane; }
+        void SetRenderer(const std::string& renderer, bool lowLatency);
+#ifdef MOONLIGHT_DIAG
+        // Feeds a recorded clip through the decoder and renderer, without a host
+        void HandleReplay(int32_t callbackId, pp::VarArray args);
+        void DelayedPaintFinished(int32_t result);
+        static void* ReplayThreadFunc(void* context);
+        int32_t m_DiagPaintDelayMs;
+#endif
         static Shader CreateProgram(const char* vertexShader, const char* fragmentShader);
         static void CreateShader(GLuint program, GLenum type, const char* source, int size);
 
@@ -136,6 +148,8 @@ class MoonlightInstance : public pp::Instance, public pp::MouseLock {
         STREAM_CONFIGURATION m_StreamConfig;
         bool m_MouseLockingFeatureEnabled;
         bool m_UseVideoPlane;
+        bool m_UseCompositor;
+        bool m_LowLatencyDecoding;
 
         // Stream lifecycle
         volatile bool m_Running;
@@ -155,6 +169,9 @@ class MoonlightInstance : public pp::Instance, public pp::MouseLock {
         Shader m_Texture2DShader;
         Shader m_RectangleArbShader;
         Shader m_ExternalOesShader;
+        pp::Compositor m_Compositor;
+        pp::CompositorLayer m_CompositorLayer;
+        uint32_t m_PictureGeneration;
         PP_VideoPicture m_NextPicture;
         bool m_HasNextPicture;
         PP_VideoPicture m_CurrentPicture;

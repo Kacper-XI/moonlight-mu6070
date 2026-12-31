@@ -25,6 +25,8 @@ MoonlightInstance::MoonlightInstance(PP_Instance instance) :
         pp::MouseLock(this),
         m_MouseLockingFeatureEnabled(false),
         m_UseVideoPlane(false),
+        m_UseCompositor(false),
+        m_LowLatencyDecoding(false),
         m_Running(false),
         m_ConnectionThreadActive(false),
         m_InputThreadActive(false),
@@ -33,6 +35,7 @@ MoonlightInstance::MoonlightInstance(PP_Instance instance) :
         m_HasPendingStart(false),
         m_PendingStartCallbackId(0),
         m_VideoDecoder(NULL),
+        m_PictureGeneration(0),
         m_HasNextPicture(false),
         m_IsPainting(false),
         m_OpusDecoder(NULL),
@@ -45,6 +48,10 @@ MoonlightInstance::MoonlightInstance(PP_Instance instance) :
         m_MousePositionY(0),
         m_HttpThreadPoolSequence(0),
         m_CallbackFactory(this) {
+#ifdef MOONLIGHT_DIAG
+    m_DiagPaintDelayMs = 0;
+#endif
+
     // This function MUST be used otherwise sockets don't work (nacl_io_init() doesn't work!)
     nacl_io_init_ppapi(pp_instance(), pp::Module::Get()->get_browser_interface());
 
@@ -245,7 +252,7 @@ void MoonlightInstance::HandleStartStream(int32_t callbackId, pp::VarArray args)
     m_GfeVersion = args.Get(9).AsString();
     m_RtspUrl = args.Get(10).AsString();
     m_MouseLockingFeatureEnabled = args.Get(7).AsString() == "1";
-    m_UseVideoPlane = args.Get(11).AsString() == "plane";
+    SetRenderer(args.Get(11).AsString(), args.Get(12).AsString() == "1");
 
     LiInitializeStreamConfiguration(&m_StreamConfig);
     m_StreamConfig.width = atoi(args.Get(1).AsString().c_str());
@@ -315,6 +322,10 @@ void MoonlightInstance::HandleMessage(const pp::Var& message) {
         PostResult(callbackId, true, pp::Var());
     } else if (method == "startRequest") {
         HandleStartStream(callbackId, params);
+#ifdef MOONLIGHT_DIAG
+    } else if (method == "replay") {
+        HandleReplay(callbackId, params);
+#endif
     } else if (method == "stopRequest") {
         HandleStopStream(callbackId);
     } else if (method == "openUrl") {

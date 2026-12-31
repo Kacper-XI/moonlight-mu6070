@@ -12,7 +12,7 @@ struct Counter {
 };
 
 Counter s_Received, s_Lost, s_Bytes, s_Decoded, s_DecodeMs, s_Rendered, s_Skipped;
-Counter s_HostFrames, s_HostTenthsMs, s_AssemblyMs, s_AudioDropped;
+Counter s_PaintMs, s_HostFrames, s_HostTenthsMs, s_AssemblyMs, s_AudioDropped;
 volatile bool s_Enabled;
 int s_LastFrameNumber;
 uint64_t s_WindowStartMs;
@@ -53,7 +53,11 @@ void OnFrameDecoded(uint32_t decodeMs) {
     s_DecodeMs.Add(decodeMs);
 }
 
-void OnFrameRendered() { s_Rendered.Add(1); }
+void OnFrameRendered(uint32_t paintMs) {
+    s_Rendered.Add(1);
+    s_PaintMs.Add(paintMs);
+}
+
 void OnFrameSkipped() { s_Skipped.Add(1); }
 void OnAudioDropped() { s_AudioDropped.Add(1); }
 
@@ -70,6 +74,7 @@ bool MaybeFormat(uint64_t nowMs, char* buf, size_t len) {
     const uint32_t received = s_Received.Take(), lost = s_Lost.Take(), bytes = s_Bytes.Take();
     const uint32_t decoded = s_Decoded.Take(), decodeMs = s_DecodeMs.Take();
     const uint32_t rendered = s_Rendered.Take(), skipped = s_Skipped.Take();
+    const uint32_t paintMs = s_PaintMs.Take();
     const uint32_t hostFrames = s_HostFrames.Take(), hostTenths = s_HostTenthsMs.Take();
     const uint32_t assemblyMs = s_AssemblyMs.Take(), audioDropped = s_AudioDropped.Take();
 
@@ -82,11 +87,11 @@ bool MaybeFormat(uint64_t nowMs, char* buf, size_t len) {
 
     snprintf(buf, len,
              "{\"rx\":%.1f,\"lost\":%u,\"mbps\":%.1f,\"decoded\":%.1f,\"decodeMs\":%.1f,"
-             "\"rendered\":%.1f,\"skipped\":%u,\"hostMs\":%.1f,\"assemblyMs\":%.1f,"
+             "\"rendered\":%.1f,\"skipped\":%u,\"paintMs\":%.1f,\"hostMs\":%.1f,\"assemblyMs\":%.1f,"
              "\"rtt\":%d,\"rttVar\":%u,\"audioDropped\":%u}",
              received / seconds, lost, bytes * 8 / seconds / 1000000.0,
              decoded / seconds, Average(decodeMs, decoded),
-             rendered / seconds, skipped, Average(hostTenths, hostFrames) / 10.0,
+             rendered / seconds, skipped, Average(paintMs, rendered), Average(hostTenths, hostFrames) / 10.0,
              Average(assemblyMs, received), haveRtt ? (int)rtt : -1, rttVariance, audioDropped);
     return true;
 }

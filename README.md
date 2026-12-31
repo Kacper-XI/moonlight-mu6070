@@ -35,8 +35,12 @@ Pick the PC, enter the PIN that the TV shows at https://localhost:47990 under PI
 Controllers that are paired with the PC work as usual and need nothing here. The TV doesn't see them, so use the remote
 for Moonlight's own menus.
 
-Defaults are 1080p, 60 fps, 20 Mbps. If the picture stutters on Wi-Fi, lower the bitrate in Settings. *Direct* video
-path is experimental: it can lower the delay and allows 1440p and 4K, but may not work on this TV.
+Defaults are 1080p, 60 fps, 20 Mbps. If the picture stutters on Wi-Fi, lower the bitrate in Settings.
+
+*Low-delay decoding* (on by default) asks the TV's decoder not to hold frames back. It turns itself off if no picture
+appears. *Video path* decides how frames reach the screen: *Standard* draws them, *Fast* hands them to the browser's
+compositor directly, and *Direct* uses Samsung's player, which also allows 1440p and 4K. Moonlight goes back to Standard
+if the TV lacks one of them.
 
 ## Certificates
 

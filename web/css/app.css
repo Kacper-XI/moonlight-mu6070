@@ -21,6 +21,11 @@ button { font: inherit; color: inherit; border: 0; outline: 0; }
 /* The TV's video plane sits below the page, so nothing may cover it */
 html.plane, html.plane body, html.plane #stage { background: transparent; }
 
+/* Moved in every refresh of a stream, hidden behind the video. See stream.js. */
+#pulse { display: none; position: absolute; left: 0; top: 0; width: 2px; height: 2px; background: #000; will-change: transform; }
+.streaming #pulse { display: block; }
+html.plane #pulse { display: none; }
+
 #ui { position: absolute; left: 0; top: 0; width: 1920px; height: 1080px; background: #10131c; }
 .streaming #ui { display: none; }
 
@@ -85,7 +90,7 @@ footer button.focused { background: #2f5fd0; }
 
 /* Settings --------------------------------------------------------------------------------- */
 .setting {
-    display: flex; align-items: center; width: 1300px; height: 64px; padding: 0 32px; margin-bottom: 6px; font-size: 30px;
+    display: flex; align-items: center; width: 1300px; height: 58px; padding: 0 32px; margin-bottom: 5px; font-size: 30px;
     border-radius: 12px; background: #171c29; text-align: left; border: 4px solid transparent;
 }
 .setting .label { flex: 1; }

@@ -3,6 +3,7 @@
     'use strict';
 
     var NO_VIDEO_TIMEOUT = 20000;
+    var NO_VIDEO_TIMEOUT_LOW_LATENCY = 8000;     // There is another way to try after this one
 
     // If a launch was aborted before the stream connected, Sunshine holds on to it for 10 seconds
     // and turns away everything else at the RTSP handshake, which takes no time. Try again until then.
@@ -42,14 +43,15 @@
         if (!statsOn || !current) return;
         var s = JSON.parse(json);
         var plane = current.renderer === 'plane';
+        var path = { gl: 'standard', compositor: 'fast', plane: 'direct' }[current.renderer];
         var lines = [
-            current.width + 'x' + current.height + ' ' + current.fps + ' fps, ' + (plane ? 'direct' : 'standard') + ' video path',
+            current.width + 'x' + current.height + ' ' + current.fps + ' fps, ' + path + ' video path',
             'Received   ' + s.rx.toFixed(1) + ' fps, ' + s.mbps.toFixed(1) + ' Mbps',
             'Lost       ' + s.lost + ' frames'
         ];
         if (!plane) {
-            lines.push('Shown      ' + s.rendered.toFixed(1) + ' fps, ' + s.skipped + ' skipped');
-            lines.push('Decoder    ' + s.decodeMs.toFixed(1) + ' ms');
+            lines.push('Decoder    ' + s.decoded.toFixed(1) + ' fps, ' + s.decodeMs.toFixed(1) + ' ms, ' + current.decoderMode);
+            lines.push('Shown      ' + s.rendered.toFixed(1) + ' fps, ' + s.paintMs.toFixed(1) + ' ms, ' + s.skipped + ' skipped');
         }
         lines.push('PC encode  ' + (s.hostMs ? s.hostMs.toFixed(1) + ' ms' : 'n/a'));
         lines.push('Network    ' + (s.rtt >= 0 ? s.rtt + ' ms round trip, ' : '') + s.assemblyMs.toFixed(1) + ' ms per frame');
@@ -174,6 +176,16 @@
         }
     }
 
+    // The browser confirms a drawn frame only after its next page update, and there is no update
+    // without a change to the page. When the TV is a moment too late with a frame, that costs a
+    // whole refresh and ends up at exactly 30 fps. A change in every refresh keeps them coming.
+    var pulse = false;
+
+    function keepUpdating() {
+        pulse = !pulse;
+        ML.$('pulse').style.transform = pulse ? 'translateX(1px)' : 'none';
+    }
+
     // Lifecycle -------------------------------------------------------------------------------
     ML.native.on('stage', function (name) {
         if (current && !current.stopping) ML.$('loading-detail').textContent = name;
@@ -197,8 +209,48 @@
                 'Close other apps, or hold the power button on the remote until the TV restarts, then try again.';
         }
     });
-    ML.native.on('planeUnsupported', function () {
-        if (current) current.fallback = true;
+    // Falling back: the stream ends, and finish() starts it again with one setting changed
+    var notice = null;     // Explains that once the picture is there
+    function useStandard(message) {
+        return function () {
+            ML.settings.values.renderer = 'gl';
+            notice = message;
+        };
+    }
+
+    function useNormalDecoding() {
+        ML.settings.values.lowLatency = false;
+        notice = 'Low-delay decoding doesn\u2019t work on this TV, so it\u2019s off now.';
+    }
+
+    function restartWith(fallback) {
+        current.fallback = fallback;
+        ML.native.call('stopRequest');
+    }
+
+    ML.native.on('planeUnsupported', function (code) {
+        if (!current) return;
+        current.fallback = useStandard('This TV doesn\u2019t support the direct video path (' +
+            (code === '0' ? 'no low-latency player' : 'error ' + code) + '). Switched to Standard.');
+    });
+    ML.native.on('compositorUnsupported', function () {
+        // The native side already carries on with the standard path
+        if (current) current.renderer = 'gl';
+        useStandard('This TV doesn\u2019t support the fast video path. Switched to Standard.')();
+        ML.settings.save();
+        ML.settings.render();
+    });
+    ML.native.on('decoderMode', function (mode) {
+        if (current) current.decoderMode = mode;
+    });
+    ML.native.on('decoderFailed', function (code) {
+        if (!current || current.stopping || current.fallback) return;
+        if (current.lowLatency) {
+            restartWith(useNormalDecoding);
+        } else {
+            current.error = 'The TV\u2019s video decoder stopped (error ' + code + ').';
+            ML.stream.stop(false);
+        }
     });
     ML.native.on('planeActive', function () {
         document.documentElement.classList.add('plane');
@@ -211,10 +263,14 @@
         lastPads = '';
         current.connected = true;
         current.watchdog = setTimeout(function () {
-            if (!current || current.visible) return;
+            if (!current || current.visible || current.stopping || current.fallback) return;
+            if (current.lowLatency && current.renderer !== 'plane') {
+                restartWith(useNormalDecoding);
+                return;
+            }
             current.error = 'Connected, but no picture appeared. Try 720p or the other video path in Settings.';
             ML.stream.stop(false);
-        }, NO_VIDEO_TIMEOUT);
+        }, current.lowLatency && current.renderer !== 'plane' ? NO_VIDEO_TIMEOUT_LOW_LATENCY : NO_VIDEO_TIMEOUT);
     });
     ML.native.on('displayVideo', function () {
         if (!current || current.stopping) return;
@@ -223,7 +279,8 @@
         setLoading(null);
         ML.$('stage').classList.add('show');
         if (ML.settings.values.stats) setStats(true);
-        ML.toast('Press Back on the remote for the menu, or Start + Select + L1 + R1 on a controller', 5000);
+        ML.toast(notice || 'Press Back on the remote for the menu, or Start + Select + L1 + R1 on a controller', notice ? 8000 : 5000);
+        notice = null;
     });
     ML.native.on('streamTerminated', function (code) {
         if (!current) return;
@@ -274,10 +331,9 @@
         ML.tv.setScreenSaver(true);
 
         if (session.fallback && !session.stopping) {
-            ML.settings.values.renderer = 'gl';
+            session.fallback();
             ML.settings.save();
             ML.settings.render();
-            ML.toast('This TV doesn\u2019t support the direct video path. Switched to Standard.', 6000);
             session.host.refresh().then(function () {
                 ML.stream.start(session.host, session.app, session.onEnd);
             }, leave);
@@ -306,6 +362,7 @@
         var size = settings.resolution.split('x');
         var session = current = {
             host: host, app: app, onEnd: onEnd, retries: retries, renderer: settings.renderer,
+            lowLatency: settings.lowLatency, decoderMode: '',
             width: parseInt(size[0], 10), height: parseInt(size[1], 10), fps: settings.fps
         };
         var keyId = new Int32Array(1);
@@ -334,7 +391,8 @@
                 host.address, String(session.width), String(session.height), String(session.fps),
                 String(settings.bitrate * 1000), key, String(keyId[0]),
                 settings.mouse === 'locked' ? '1' : '0',
-                host.appVersion, host.gfeVersion, sessionUrl, session.renderer
+                host.appVersion, host.gfeVersion, sessionUrl, session.renderer,
+                session.lowLatency ? '1' : '0'
             ]);
         }, function (error) {
             if (!session.stopping) {
@@ -371,8 +429,12 @@
 
         // Once per display frame
         tick: function () {
-            if (current && current.connected) forwardGamepads();
+            if (!current || !current.connected) return;
+            forwardGamepads();
+            if (current.renderer !== 'plane') keepUpdating();
         },
+
+        keepUpdating: keepUpdating,
 
         menuOpen: function () { return !!menuLayer; }
     };

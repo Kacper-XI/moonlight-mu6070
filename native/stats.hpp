@@ -12,7 +12,7 @@ void Reset();
 
 void OnFrameReceived(int frameNumber, uint32_t bytes, uint16_t hostLatencyTenthsMs, uint32_t assemblyMs);
 void OnFrameDecoded(uint32_t decodeMs);
-void OnFrameRendered();
+void OnFrameRendered(uint32_t paintMs);
 void OnFrameSkipped();
 void OnAudioDropped();
 
