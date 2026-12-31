@@ -313,8 +313,8 @@ static int CreatePlayer(int width, int height, int fps) {
     pthread_mutex_unlock(&s_PlaneMutex);
 
     // Prefer Samsung's low latency player mode when the TV supports it, otherwise fall back to
-    // MediaPlayerModeDefault (guaranteed on Tizen 3.0 sets like MU6070, ~4-frame / 55 ms buffer
-    // on the hardware video plane at ~7% TV CPU).
+    // MediaPlayerModeDefault (guaranteed on Tizen 3.0 sets like MU6070, running on the hardware
+    // video plane at ~7% TV CPU with a 2-frame / ~34 ms decoder pipeline floor).
     s_PlayerDefaultMode = false;
     s_Player.reset(new NaClPlayer::MediaPlayer(NaClPlayer::MediaPlayer::BindPlayerToDisplay,
                                                NaClPlayer::MediaPlayer::MediaPlayerModeLowLatency));
@@ -406,11 +406,15 @@ static int SubmitToPlayer(PDECODE_UNIT decodeUnit, unsigned int length) {
         }
 
         const uint64_t nowMs = LiGetMillis();
+        double pktDur = 1.0 / s_PlayerFps;
         pthread_mutex_lock(&s_PlaneMutex);
         if (!s_Plane.playing) {
-            // Pack initial buffering frames at nominal frame cadence so even a slow static desktop
-            // start (~20 fps) doesn't lock in 170+ ms of permanent latency once 60 fps begins.
-            pts = s_Plane.bufferedFrames * (1.0 / s_PlayerFps);
+            // Samsung's MediaPlayerModeDefault triggers OnBufferingComplete() after 4 frames
+            // regardless of PTS span, and holds any startup PTS offset as permanent latency.
+            // Packing the 4 initial frames 1 ms apart (0..3 ms) eliminates ~47 ms of artificial
+            // startup delay so playback locks at the 2-frame (~34 ms) hardware decoder floor.
+            pts = s_Plane.bufferedFrames * 0.001;
+            pktDur = 0.001;
             s_Plane.bufferedFrames++;
         } else {
             pts = s_Plane.playBasePts + (nowMs - s_Plane.playWallMs) / 1000.0;
@@ -420,20 +424,40 @@ static int SubmitToPlayer(PDECODE_UNIT decodeUnit, unsigned int length) {
         }
         s_LastPacketPts = pts;
         pthread_mutex_unlock(&s_PlaneMutex);
-    } else {
-        // Timestamps live in the player's running time, which started at Play(). Stamping frames
-        // with "now" means they are never considered late (and dropped) nor early (and held back).
-        pts = (LiGetMillis() - s_PlayerStartMs) / 1000.0;
-        if (pts <= s_LastPacketPts) {
-            pts = s_LastPacketPts + 0.001;
+
+        NaClPlayer::ESPacket packet;
+        packet.pts = pts;
+        packet.dts = pts;
+        packet.duration = pktDur;
+        packet.is_key_frame = decodeUnit->frameType == FRAME_TYPE_IDR;
+        packet.size = length;
+        packet.buffer = s_DecodeBuffer;
+
+        const int32_t err = s_PlayerStream->AppendPacket(packet);
+        if (err != NaClPlayer::ErrorCodes::Success) {
+            if (!s_LoggedDecodeError) {
+                MoonlightInstance::ClLogMessage("Video plane: AppendPacket failed: %d", err);
+                s_LoggedDecodeError = true;
+            }
+            return DR_NEED_IDR;
         }
-        s_LastPacketPts = pts;
+        pthread_mutex_lock(&s_PlaneMutex);
+        s_Plane.framesPushed++;
+        pthread_mutex_unlock(&s_PlaneMutex);
+        return DR_OK;
     }
+
+    // Low-latency mode: timestamps live in the player's running time, which started at Play().
+    pts = (LiGetMillis() - s_PlayerStartMs) / 1000.0;
+    if (pts <= s_LastPacketPts) {
+        pts = s_LastPacketPts + 0.001;
+    }
+    s_LastPacketPts = pts;
 
     NaClPlayer::ESPacket packet;
     packet.pts = pts;
     packet.dts = pts;
-    packet.duration = s_PlayerDefaultMode ? (1.0 / s_PlayerFps) : 0;
+    packet.duration = 0;
     packet.is_key_frame = decodeUnit->frameType == FRAME_TYPE_IDR;
     packet.size = length;
     packet.buffer = s_DecodeBuffer;
@@ -447,11 +471,7 @@ static int SubmitToPlayer(PDECODE_UNIT decodeUnit, unsigned int length) {
         return DR_NEED_IDR;
     }
 
-    if (s_PlayerDefaultMode) {
-        pthread_mutex_lock(&s_PlaneMutex);
-        s_Plane.framesPushed++;
-        pthread_mutex_unlock(&s_PlaneMutex);
-    } else if (!s_FirstFrameDisplayed) {
+    if (!s_FirstFrameDisplayed) {
         s_FirstFrameDisplayed = true;
         g_Instance->PostMessage(pp::Var("displayVideo"));
     }

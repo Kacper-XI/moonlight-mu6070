@@ -42,9 +42,9 @@ about 28, the TV itself is busy with something in the background, and opening Mo
 should: hold the power button on the remote until it turns off and on again.
 
 *Low-delay decoding* (on by default) asks the TV's decoder not to hold frames back. It applies to the *Standard* path and turns itself off if no picture
-appears; the MU6070 doesn't have this mode. *Video path* offers *Standard* (GL) and *Direct* (Samsung's hardware video plane, using `MediaPlayerModeLowLatency` when available or `MediaPlayerModeDefault` on 2017 MU6070 sets). Direct cuts TV CPU usage dramatically (~7–12% vs ~38%), keeps ~50–60 ms buffer lag at 60 fps, avoids browser compositor slowdowns, and unlocks 1440p60 and 4K60 streaming. Moonlight falls back to Standard if the TV has no NaCl video player.
+appears; the MU6070 doesn't have this mode. *Video path* now defaults to *Direct* (Samsung's hardware video plane, using `MediaPlayerModeLowLatency` when available or `MediaPlayerModeDefault` on 2017 MU6070 sets). Direct cuts TV CPU usage dramatically and avoids browser compositor slowdowns. The default remains 1080p60, with 1440p60 and 4K60 selectable for the TV's 4K panel. Moonlight automatically falls back to *Standard* if the TV lacks Samsung's NaCl MediaPlayer.
 
-Measured on an MU6070: Direct uses ~7–11% TV CPU with ~50–60 ms buffer lag at 1080p60, 1440p60, and 4K60; Standard shows 59–60 fps with ~60 ms decode.
+Measured on an MU6070: Direct uses ~7–11% TV CPU with ~34 ms buffer lag (a 2-frame hardware decoder floor), down from ~55 ms in 1.2.3 and ~80 ms on Standard GL.
 
 ## Certificates
 

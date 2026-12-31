@@ -14,7 +14,8 @@
         resolution: '1920x1080',
         fps: 60,
         bitrate: 20,
-        renderer: 'gl',
+        renderer: 'plane',
+        directDefaulted: true,
         lowLatency: true,
         hostAudio: false,
         optimize: false,
@@ -61,7 +62,7 @@
           }),
           help: 'Changing resolution or frame rate resets this to a sensible value. Lower it if the picture stutters, especially on Wi-Fi.' },
         { key: 'renderer', label: 'Video path', presetBitrate: true,
-          options: [{ value: 'gl', label: 'Standard' }, { value: 'plane', label: 'Direct' }],
+          options: [{ value: 'plane', label: 'Direct' }, { value: 'gl', label: 'Standard' }],
           help: 'Direct uses the TV\u2019s hardware video player for much lower CPU use and supports 1440p and 4K. Moonlight switches back to Standard if unavailable.' },
         { key: 'lowLatency', label: 'Low-delay decoding', options: OFF_ON,
           help: 'Keeps the TV\u2019s decoder from holding frames back. Turns itself off if no picture appears.' },
@@ -112,6 +113,11 @@
             Object.keys(values).forEach(function (key) {
                 if (typeof saved[key] === typeof values[key]) values[key] = saved[key];
             });
+            if (!saved.directDefaulted) {
+                values.renderer = 'plane';
+                values.directDefaulted = true;
+                save();
+            }
             sanitize();
         },
 
