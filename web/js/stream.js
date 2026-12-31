@@ -10,6 +10,8 @@
     var RETRY_DELAY = 2000;
     var MAX_RETRIES = 6;
 
+    var F15 = 126;
+
     var ERRORS = {
         '-100': 'No video arrived from the PC. Its firewall is probably blocking Sunshine (UDP ports 47998 to 48000).',
         '-101': 'The network is too slow for this bitrate. Lower the bitrate in Settings or use a network cable.',
@@ -55,7 +57,9 @@
         }
         lines.push('PC encode  ' + (s.hostMs ? s.hostMs.toFixed(1) + ' ms' : 'n/a'));
         lines.push('Network    ' + (s.rtt >= 0 ? s.rtt + ' ms round trip, ' : '') + s.assemblyMs.toFixed(1) + ' ms per frame');
-        if (s.audioDropped) lines.push('Audio      ' + s.audioDropped + ' packets dropped');
+        if (s.audioLost || s.audioGaps || s.audioSkipped) {
+            lines.push('Sound      ' + s.audioLost + ' lost, ' + s.audioGaps + ' gaps, ' + s.audioSkipped + ' skipped');
+        }
         ML.$('stats').textContent = lines.join('\n');
     });
 
@@ -262,6 +266,10 @@
         if (!current) return;
         lastPads = '';
         current.connected = true;
+        // While the PC's monitors sleep, Windows stops updating its desktop and only about 20 pictures a
+        // second arrive. Controllers don't wake them, but any key does. This one has no function.
+        ML.native.post('sendKey', [F15, 1, 0]);
+        ML.native.post('sendKey', [F15, 0, 0]);
         current.watchdog = setTimeout(function () {
             if (!current || current.visible || current.stopping || current.fallback) return;
             if (current.lowLatency && current.renderer !== 'plane') {

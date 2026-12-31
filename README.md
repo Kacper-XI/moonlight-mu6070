@@ -37,6 +37,10 @@ for Moonlight's own menus.
 
 Defaults are 1080p, 60 fps, 20 Mbps. If the picture stutters on Wi-Fi, lower the bitrate in Settings.
 
+If everything is suddenly stuck at about 30 fps, look at the statistics (Play/Pause). When "Received" says 60 and "Shown"
+about 28, the TV itself is busy with something in the background, and opening Moonlight again doesn't help. Restarting the TV
+should: hold the power button on the remote until it turns off and on again.
+
 *Low-delay decoding* (on by default) asks the TV's decoder not to hold frames back. It turns itself off if no picture
 appears; the MU6070 doesn't have this mode. *Video path* decides how frames reach the screen: *Standard* draws them, and
 *Direct* uses Samsung's low-latency player, which also allows 1440p and 4K. Moonlight goes back to Standard if the TV
