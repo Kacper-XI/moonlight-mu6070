@@ -120,7 +120,9 @@ class MoonlightInstance : public pp::Instance, public pp::MouseLock {
         void PresentPicture();
         void PictureReleased(int32_t result, PP_VideoPicture picture, uint32_t generation);
         void PaintFinished(int32_t result);
-        void DestroyDecoder(int32_t result, void* waiter);
+        bool CanReuseDecoder(int width, int height) const;
+        void DeleteDecoder();
+        void ParkDecoder(int32_t result, void* waiter);
         bool UsesVideoPlane() const { return m_UseVideoPlane; }
         void SetRenderer(const std::string& renderer, bool lowLatency);
 #ifdef MOONLIGHT_DIAG
@@ -166,6 +168,10 @@ class MoonlightInstance : public pp::Instance, public pp::MouseLock {
         // GL renderer
         pp::Graphics3D m_Graphics3D;
         pp::VideoDecoder* m_VideoDecoder;
+        bool m_DecoderFailed;
+        int m_SurfaceWidth, m_SurfaceHeight;
+        bool m_SurfaceUsesCompositor;
+        bool m_DecoderWantedLowLatency, m_DecoderIsLowLatency;
         Shader m_Texture2DShader;
         Shader m_RectangleArbShader;
         Shader m_ExternalOesShader;

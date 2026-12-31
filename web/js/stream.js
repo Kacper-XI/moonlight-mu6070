@@ -178,7 +178,7 @@
 
     // The browser confirms a drawn frame only after its next page update, and there is no update
     // without a change to the page. When the TV is a moment too late with a frame, that costs a
-    // whole refresh and ends up at exactly 30 fps. A change in every refresh keeps them coming.
+    // whole refresh. A change in every refresh keeps them coming.
     var pulse = false;
 
     function keepUpdating() {
@@ -211,9 +211,9 @@
     });
     // Falling back: the stream ends, and finish() starts it again with one setting changed
     var notice = null;     // Explains that once the picture is there
-    function useRenderer(renderer, message) {
+    function useStandard(message) {
         return function () {
-            ML.settings.values.renderer = renderer;
+            ML.settings.values.renderer = 'gl';
             notice = message;
         };
     }
@@ -230,13 +230,13 @@
 
     ML.native.on('planeUnsupported', function (code) {
         if (!current) return;
-        current.fallback = useRenderer('compositor', 'This TV doesn\u2019t support the direct video path (' +
-            (code === '0' ? 'no low-latency player' : 'error ' + code) + '). Switched to Fast.');
+        current.fallback = useStandard('This TV doesn\u2019t support the direct video path (' +
+            (code === '0' ? 'no low-latency player' : 'error ' + code) + '). Switched to Standard.');
     });
     ML.native.on('compositorUnsupported', function () {
         // The native side already carries on with the standard path
         if (current) current.renderer = 'gl';
-        useRenderer('gl', 'This TV doesn\u2019t support the fast video path. Switched to Standard.')();
+        useStandard('This TV doesn\u2019t support the fast video path. Switched to Standard.')();
         ML.settings.save();
         ML.settings.render();
     });

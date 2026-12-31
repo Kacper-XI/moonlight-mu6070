@@ -45,7 +45,6 @@ namespace NaClPlayer = Samsung::NaClPlayer;
 static unsigned char* s_DecodeBuffer;
 static unsigned int s_DecodeBufferLength;
 static GLenum s_LastTextureTarget;
-static GLuint s_LastTextureId;
 static bool s_FirstFrameDisplayed;
 static bool s_LoggedDecodeError;
 static bool s_LoggedCompositorError;
@@ -275,7 +274,20 @@ void MoonlightInstance::DidChangeView(const pp::View& view) {
     m_PluginRect = view.GetRect();
 }
 
+// Deleting the decoder crashes the TV's browser about one time in twelve, no matter how idle it is,
+// and the TV may then refuse to open the app again for minutes. So keep it from one stream to the
+// next, together with the GL context that it was made for.
+bool MoonlightInstance::CanReuseDecoder(int width, int height) const {
+    return m_VideoDecoder != NULL && !m_DecoderFailed && width == m_SurfaceWidth && height == m_SurfaceHeight &&
+        m_UseCompositor == m_SurfaceUsesCompositor && m_LowLatencyDecoding == m_DecoderWantedLowLatency;
+}
+
 bool MoonlightInstance::InitializeRenderingSurface(int width, int height) {
+    if (CanReuseDecoder(width, height)) {
+        return true;
+    }
+    DeleteDecoder();
+
     if (!glInitializePPAPI(pp::Module::Get()->get_browser_interface())) {
         ClDisplayMessage("Unable to initialize OpenGL");
         return false;
@@ -292,6 +304,9 @@ bool MoonlightInstance::InitializeRenderingSurface(int width, int height) {
         PP_GRAPHICS3DATTRIB_SAMPLE_BUFFERS, 0,
         PP_GRAPHICS3DATTRIB_WIDTH,          width,
         PP_GRAPHICS3DATTRIB_HEIGHT,         height,
+        // By default the browser copies the whole picture at every swap to preserve it, which costs an
+        // MU6070 almost half of its frames. It only listens to this here: SetAttribs() does nothing.
+        PP_GRAPHICS3DATTRIB_SWAP_BEHAVIOR,  PP_GRAPHICS3DATTRIB_BUFFER_DESTROYED,
         PP_GRAPHICS3DATTRIB_NONE
     };
     m_Graphics3D = pp::Graphics3D(this, contextAttributes);
@@ -303,7 +318,9 @@ bool MoonlightInstance::InitializeRenderingSurface(int width, int height) {
     m_HasNextPicture = false;
     m_IsPainting = false;
     s_LastTextureTarget = 0;
-    s_LastTextureId = 0;
+    m_SurfaceWidth = width;
+    m_SurfaceHeight = height;
+    m_SurfaceUsesCompositor = m_UseCompositor;
 
     if (m_UseCompositor) {
         m_Compositor = pp::Compositor(this);
@@ -321,12 +338,6 @@ bool MoonlightInstance::InitializeRenderingSurface(int width, int height) {
         m_UseCompositor = false;
         PostMessage(pp::Var("compositorUnsupported"));
     }
-
-    const int32_t swapBehaviorAttribute[] = {
-        PP_GRAPHICS3DATTRIB_SWAP_BEHAVIOR, PP_GRAPHICS3DATTRIB_BUFFER_DESTROYED,
-        PP_GRAPHICS3DATTRIB_NONE
-    };
-    m_Graphics3D.SetAttribs(swapBehaviorAttribute);
 
     if (!BindGraphics(m_Graphics3D)) {
         ClDisplayMessage("Unable to bind OpenGL context");
@@ -375,14 +386,26 @@ void MoonlightInstance::ReleaseRenderingSurface() {
     m_PictureGeneration++;
 }
 
-// Must run on the main thread: that is where the GL context is current and where the decoder's
+// These must run on the main thread: that is where the GL context is current and where the decoder's
 // picture callbacks and the paint callbacks run. Tearing down anywhere else races with them.
-void MoonlightInstance::DestroyDecoder(int32_t result, void* waiter) {
+void MoonlightInstance::DeleteDecoder() {
+    if (m_VideoDecoder == NULL) {
+        return;
+    }
     delete m_VideoDecoder;
     m_VideoDecoder = NULL;
+    m_DecoderFailed = false;
     m_HasNextPicture = false;
     m_IsPainting = false;
     ReleaseRenderingSurface();
+}
+
+void MoonlightInstance::ParkDecoder(int32_t result, void* waiter) {
+    // A picture that is being painted right now goes back in PaintFinished()
+    if (m_HasNextPicture) {
+        m_VideoDecoder->RecyclePicture(m_NextPicture);
+        m_HasNextPicture = false;
+    }
     ((Waiter*)waiter)->Signal(0);
 }
 
@@ -482,10 +505,8 @@ void MoonlightInstance::PaintPicture() {
         glActiveTexture(GL_TEXTURE0);
         s_LastTextureTarget = m_CurrentPicture.texture_target;
     }
-    if (targetChanged || m_CurrentPicture.texture_id != s_LastTextureId) {
-        glBindTexture(m_CurrentPicture.texture_target, m_CurrentPicture.texture_id);
-        s_LastTextureId = m_CurrentPicture.texture_id;
-    }
+    // Always, because a new stream may bring new textures under the same names
+    glBindTexture(m_CurrentPicture.texture_target, m_CurrentPicture.texture_id);
 
     // The quad covers everything, but clearing tells tile based GPUs (like this TV's Mali) that
     // they don't have to load the previous contents.
@@ -583,6 +604,15 @@ int MoonlightInstance::VidDecSetup(int videoFormat, int width, int height, int r
         return 0;
     }
 
+    if (g_Instance->m_VideoDecoder != NULL) {
+        // Kept from the last stream. The new one begins with an IDR frame and its own SPS.
+        g_Instance->PostMessage(pp::Var(std::string("decoderMode: ") +
+            (g_Instance->m_DecoderIsLowLatency ? "low latency" : "normal")));
+        pp::Module::Get()->core()->CallOnMainThread(0,
+            g_Instance->m_CallbackFactory.NewCallback(&MoonlightInstance::DispatchGetPicture));
+        return 0;
+    }
+
     // The TV has a single hardware decoder and the previous owner (another app's video, or our
     // own last stream) gives it up asynchronously, so be patient. There is no CPU fallback: the
     // TV's CPU can't keep up with even 720p.
@@ -628,6 +658,9 @@ int MoonlightInstance::VidDecSetup(int videoFormat, int width, int height, int r
         return -1;
     }
 
+    g_Instance->m_DecoderFailed = false;
+    g_Instance->m_DecoderWantedLowLatency = g_Instance->m_LowLatencyDecoding;
+    g_Instance->m_DecoderIsLowLatency = lowLatencyMode;
     g_Instance->PostMessage(pp::Var(std::string("decoderMode: ") +
         (lowLatencyMode ? "low latency" : "normal")));
 
@@ -640,9 +673,14 @@ void MoonlightInstance::VidDecCleanup(void) {
     if (g_Instance->m_UseVideoPlane) {
         RunOnPlayerThread(g_Instance->m_PlayerThread, false, 0, 0, 0);
     } else {
+        // Drop what is left of this stream. This also ends the pending GetPicture().
+        if (g_Instance->m_VideoDecoder->Reset(pp::BlockUntilComplete()) != PP_OK) {
+            g_Instance->m_DecoderFailed = true;
+        }
+
         Waiter waiter;
         pp::Module::Get()->core()->CallOnMainThread(0,
-            g_Instance->m_CallbackFactory.NewCallback(&MoonlightInstance::DestroyDecoder, (void*)&waiter));
+            g_Instance->m_CallbackFactory.NewCallback(&MoonlightInstance::ParkDecoder, (void*)&waiter));
         waiter.Wait();
     }
     FreeDecodeBuffer();
@@ -718,6 +756,7 @@ int MoonlightInstance::VidDecSubmitDecodeUnit(PDECODE_UNIT decodeUnit) {
                                                            pp::BlockUntilComplete());
     if (err != PP_OK) {
         // The decoder doesn't recover from errors, so the page has to start over
+        g_Instance->m_DecoderFailed = true;
         if (!s_LoggedDecodeError && err != PP_ERROR_ABORTED) {
             g_Instance->PostMessage(pp::Var("decoderFailed: " + std::to_string(err)));
             s_LoggedDecodeError = true;

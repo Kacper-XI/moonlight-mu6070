@@ -38,10 +38,12 @@ for Moonlight's own menus.
 Defaults are 1080p, 60 fps, 20 Mbps. If the picture stutters on Wi-Fi, lower the bitrate in Settings.
 
 *Low-delay decoding* (on by default) asks the TV's decoder not to hold frames back. It turns itself off if no picture
-appears. *Video path* decides how frames reach the screen. *Fast* (the default) hands them to the browser's compositor
-directly, and *Standard* draws them first. With the same 1080p clip, an MU6070 showed 60 fps with Fast and about 35 with
-Standard. *Direct* uses Samsung's low-latency player, which also allows 1440p and 4K, but the MU6070 doesn't offer it. If
-the TV lacks one of them, Moonlight switches to another.
+appears; the MU6070 doesn't have this mode. *Video path* decides how frames reach the screen: *Standard* draws them, and
+*Direct* uses Samsung's low-latency player, which also allows 1440p and 4K. Moonlight goes back to Standard if the TV
+lacks that player, like the MU6070 does.
+
+Measured on an MU6070 at 1080p60: 59 to 60 fps shown, and about 60 ms in the TV's decoder, which always holds 3 to 4
+frames.
 
 ## Certificates
 

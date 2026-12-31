@@ -86,11 +86,13 @@ void MoonlightInstance::DelayedPaintFinished(int32_t result) {
     }
 }
 
-// clip, width, height, fps, seconds, renderer, low latency, paint delay in ms
+// clip (null: the last one), width, height, fps, seconds, renderer, low latency, paint delay in ms
 void MoonlightInstance::HandleReplay(int32_t callbackId, pp::VarArray args) {
-    pp::VarArrayBuffer buffer(args.Get(0));
-    s_Clip.assign((unsigned char*)buffer.Map(), (unsigned char*)buffer.Map() + buffer.ByteLength());
-    buffer.Unmap();
+    if (args.Get(0).is_array_buffer()) {
+        pp::VarArrayBuffer buffer(args.Get(0));
+        s_Clip.assign((unsigned char*)buffer.Map(), (unsigned char*)buffer.Map() + buffer.ByteLength());
+        buffer.Unmap();
+    }
     s_Width = args.Get(1).AsInt();
     s_Height = args.Get(2).AsInt();
     s_Fps = args.Get(3).AsInt();

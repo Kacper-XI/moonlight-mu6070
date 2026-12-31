@@ -35,6 +35,12 @@ MoonlightInstance::MoonlightInstance(PP_Instance instance) :
         m_HasPendingStart(false),
         m_PendingStartCallbackId(0),
         m_VideoDecoder(NULL),
+        m_DecoderFailed(false),
+        m_SurfaceWidth(0),
+        m_SurfaceHeight(0),
+        m_SurfaceUsesCompositor(false),
+        m_DecoderWantedLowLatency(false),
+        m_DecoderIsLowLatency(false),
         m_PictureGeneration(0),
         m_HasNextPicture(false),
         m_IsPainting(false),
@@ -169,8 +175,11 @@ void MoonlightInstance::OnStopComplete(int32_t unused) {
     UnlockMouseOrJustReleaseInput();
     ResetGamepads();
 
-    // Normally gone already, unless we failed before the decoder was ever set up
-    ReleaseRenderingSurface();
+    // The decoder stays for the next stream, and so does the surface it belongs to. Without a
+    // decoder, we failed before it was ever set up.
+    if (m_VideoDecoder == NULL) {
+        ReleaseRenderingSurface();
+    }
 
     if (m_HasPendingStart) {
         // The page has already moved on to the next stream, so don't report the end of this one
@@ -272,7 +281,10 @@ void MoonlightInstance::HandleStartStream(int32_t callbackId, pp::VarArray args)
 
     stats::Reset();
 
-    // The video plane sits below the page and needs no GL surface
+    // The video plane sits below the page and needs no GL surface, but it does need the decoder
+    if (m_UseVideoPlane) {
+        DeleteDecoder();
+    }
     if (m_UseVideoPlane || InitializeRenderingSurface(m_StreamConfig.width, m_StreamConfig.height)) {
         pthread_create(&m_ConnectionThread, NULL, MoonlightInstance::ConnectionThreadFunc, this);
         m_ConnectionThreadActive = true;

@@ -14,13 +14,12 @@
         resolution: '1920x1080',
         fps: 60,
         bitrate: 20,
-        renderer: 'compositor',
+        renderer: 'gl',
         lowLatency: true,
         hostAudio: false,
         optimize: false,
         mouse: 'pointer',
-        stats: false,
-        revision: 2
+        stats: false
     };
 
     function preset() {
@@ -34,6 +33,8 @@
     }
 
     function sanitize() {
+        // The "Fast" path of 1.1.0 can freeze the TV's browser, and Standard is as fast now
+        if (values.renderer !== 'plane') values.renderer = 'gl';
         if (!resolutions().some(function (r) { return r.value === values.resolution; })) {
             values.resolution = '1920x1080';
         }
@@ -60,9 +61,8 @@
           }),
           help: 'Changing resolution or frame rate resets this to a sensible value. Lower it if the picture stutters, especially on Wi-Fi.' },
         { key: 'renderer', label: 'Video path', presetBitrate: true,
-          options: [{ value: 'compositor', label: 'Fast' }, { value: 'gl', label: 'Standard' },
-              { value: 'plane', label: 'Direct (experimental)' }],
-          help: 'Fast is the only one that reaches 60 fps on the MU6070. Try Standard if the picture looks wrong. Direct uses the TV\u2019s own video player, which the MU6070 doesn\u2019t offer to apps.' },
+          options: [{ value: 'gl', label: 'Standard' }, { value: 'plane', label: 'Direct (experimental)' }],
+          help: 'Direct uses the TV\u2019s own video player, which the MU6070 doesn\u2019t offer to apps. Moonlight switches back to Standard if it\u2019s missing.' },
         { key: 'lowLatency', label: 'Low-delay decoding', options: OFF_ON,
           help: 'Keeps the TV\u2019s decoder from holding frames back. Turns itself off if no picture appears.' },
         { key: 'hostAudio', label: 'Also play sound on the PC', options: OFF_ON, help: '' },
@@ -109,9 +109,6 @@
 
         load: function () {
             var saved = ML.store.get('settings', {});
-            // Up to 1.1.0, Standard was the default. It only reaches about 35 fps.
-            if (!(saved.revision >= 2) && saved.renderer === 'gl') delete saved.renderer;
-            delete saved.revision;
             Object.keys(values).forEach(function (key) {
                 if (typeof saved[key] === typeof values[key]) values[key] = saved[key];
             });
