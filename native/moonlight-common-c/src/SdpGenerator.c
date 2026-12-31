@@ -501,8 +501,9 @@ static PSDP_OPTION getAttributesList(char*urlSafeAddr) {
             if ((AudioCallbacks.capabilities & CAPABILITY_SLOW_OPUS_DECODER) ||
                      ((AudioCallbacks.capabilities & CAPABILITY_SUPPORTS_ARBITRARY_AUDIO_DURATION) != 0 &&
                        StreamConfig.bitrate < LOW_AUDIO_BITRATE_TRESHOLD)) {
-                // Use 10 ms packets for slow devices and networks to balance latency and bandwidth usage
-                AudioPacketDuration = 10;
+                // Use 20 ms packets when the client opts into arbitrary durations alongside
+                // slow Opus decoding (halves audio IPC packets), otherwise 10 ms.
+                AudioPacketDuration = (AudioCallbacks.capabilities & CAPABILITY_SUPPORTS_ARBITRARY_AUDIO_DURATION) ? 20 : 10;
             }
             else {
                 // Use 5 ms packets by default for lowest latency

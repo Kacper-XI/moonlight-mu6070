@@ -85,35 +85,51 @@ class SoundBuffer {
             }
 
             uint32_t read = m_Read;
-            for (int i = 0; i < frames; i++) {
-                if ((int)(m_Write - read) < 4) {
-                    // Nothing left. Let the last sample fade away instead of cutting it off.
-                    for (int n = 0; i < frames; i++, n++) {
-                        const float gain = n < FADE ? 1.0f - (float)n / FADE : 0.0f;
-                        output[i * CHANNELS] = (short)(m_Last[0] * gain);
-                        output[i * CHANNELS + 1] = (short)(m_Last[1] * gain);
+            if (frames > 0 && step == 1.0f && m_Fraction == 0.0f && m_FadeIn >= FADE &&
+                (int)(m_Write - read) >= frames + 3) {
+                const int start = (int)((read + 1) % SIZE);
+                const int samples = frames * CHANNELS;
+                const int first = (SIZE - start) * CHANNELS;
+                if (first >= samples) {
+                    memcpy(output, &m_Samples[start * CHANNELS], samples * sizeof(short));
+                } else {
+                    memcpy(output, &m_Samples[start * CHANNELS], first * sizeof(short));
+                    memcpy(output + first, m_Samples, (samples - first) * sizeof(short));
+                }
+                m_Last[0] = output[(frames - 1) * CHANNELS];
+                m_Last[1] = output[(frames - 1) * CHANNELS + 1];
+                read += frames;
+            } else {
+                for (int i = 0; i < frames; i++) {
+                    if ((int)(m_Write - read) < 4) {
+                        // Nothing left. Let the last sample fade away instead of cutting it off.
+                        for (int n = 0; i < frames; i++, n++) {
+                            const float gain = n < FADE ? 1.0f - (float)n / FADE : 0.0f;
+                            output[i * CHANNELS] = (short)(m_Last[0] * gain);
+                            output[i * CHANNELS + 1] = (short)(m_Last[1] * gain);
+                        }
+                        m_Filling = true;
+                        event = RAN_DRY;
+                        break;
                     }
-                    m_Filling = true;
-                    event = RAN_DRY;
-                    break;
+                    float gain = 1.0f;
+                    if (m_FadeIn < FADE) {
+                        gain = (float)m_FadeIn++ / FADE;
+                    }
+                    for (int c = 0; c < CHANNELS; c++) {
+                        const float a = At(read, c), b = At(read + 1, c), d = At(read + 2, c), e = At(read + 3, c);
+                        // Cubic interpolation between b and d
+                        const float t = m_Fraction;
+                        const float value = b + 0.5f * t * (d - a + t * (2 * a - 5 * b + 4 * d - e + t * (3 * (b - d) + e - a)));
+                        const float out = fmaxf(-32768.0f, fminf(32767.0f, value * gain));
+                        output[i * CHANNELS + c] = (short)out;
+                        m_Last[c] = out;
+                    }
+                    m_Fraction += step;
+                    const int whole = (int)m_Fraction;
+                    m_Fraction -= whole;
+                    read += whole;
                 }
-                float gain = 1.0f;
-                if (m_FadeIn < FADE) {
-                    gain = (float)m_FadeIn++ / FADE;
-                }
-                for (int c = 0; c < CHANNELS; c++) {
-                    const float a = At(read, c), b = At(read + 1, c), d = At(read + 2, c), e = At(read + 3, c);
-                    // Cubic interpolation between b and d
-                    const float t = m_Fraction;
-                    const float value = b + 0.5f * t * (d - a + t * (2 * a - 5 * b + 4 * d - e + t * (3 * (b - d) + e - a)));
-                    const float out = fmaxf(-32768.0f, fminf(32767.0f, value * gain));
-                    output[i * CHANNELS + c] = (short)out;
-                    m_Last[c] = out;
-                }
-                m_Fraction += step;
-                const int whole = (int)m_Fraction;
-                m_Fraction -= whole;
-                read += whole;
             }
             // The samples were copied before their room is given back
             __sync_synchronize();

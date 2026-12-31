@@ -41,13 +41,10 @@ If everything is suddenly stuck at about 30 fps, look at the statistics (Play/Pa
 about 28, the TV itself is busy with something in the background, and opening Moonlight again doesn't help. Restarting the TV
 should: hold the power button on the remote until it turns off and on again.
 
-*Low-delay decoding* (on by default) asks the TV's decoder not to hold frames back. It turns itself off if no picture
-appears; the MU6070 doesn't have this mode. *Video path* decides how frames reach the screen: *Standard* draws them, and
-*Direct* uses Samsung's low-latency player, which also allows 1440p and 4K. Moonlight goes back to Standard if the TV
-lacks that player, like the MU6070 does.
+*Low-delay decoding* (on by default) asks the TV's decoder not to hold frames back. It applies to the *Standard* path and turns itself off if no picture
+appears; the MU6070 doesn't have this mode. *Video path* offers *Standard* (GL) and *Direct* (Samsung's hardware video plane, using `MediaPlayerModeLowLatency` when available or `MediaPlayerModeDefault` on 2017 MU6070 sets). Direct cuts TV CPU usage dramatically (~7–12% vs ~38%), keeps ~50–60 ms buffer lag at 60 fps, avoids browser compositor slowdowns, and unlocks 1440p60 and 4K60 streaming. Moonlight falls back to Standard if the TV has no NaCl video player.
 
-Measured on an MU6070 at 1080p60: 59 to 60 fps shown, and about 60 ms in the TV's decoder, which always holds 3 to 4
-frames.
+Measured on an MU6070: Direct uses ~7–11% TV CPU with ~50–60 ms buffer lag at 1080p60, 1440p60, and 4K60; Standard shows 59–60 fps with ~60 ms decode.
 
 ## Certificates
 

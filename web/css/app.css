@@ -119,6 +119,7 @@ footer button.focused { background: #2f5fd0; }
 #stats {
     display: none; position: absolute; left: 24px; top: 24px; padding: 16px 24px; border-radius: 10px;
     background: rgba(0, 0, 0, .72); font: 24px/1.4 monospace; color: #d6ffd9;
+    transform: translateZ(0);
 }
 #network-warning {
     display: none; position: absolute; right: 24px; top: 24px; padding: 12px 24px; border-radius: 10px;

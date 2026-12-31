@@ -374,6 +374,13 @@ SOCKET bindUdpSocket(int addressFamily, struct sockaddr_storage* localAddr, SOCK
     if (bufferSize == 0 || bufferSize > n3ds_max_buf_size)
         bufferSize = n3ds_max_buf_size;
 #endif
+#ifdef LC_CHROME
+    // Chromium's PPB_UDPSocket rejects receive buffers above 2 MB; stepping down by 16 KB
+    // from 23 MB would otherwise issue >1,200 failing synchronous IPCs on every stream start.
+    if (bufferSize > 2 * 1024 * 1024) {
+        bufferSize = 2 * 1024 * 1024;
+    }
+#endif
     if (bufferSize != 0) {
         // We start at the requested recv buffer value and step down until we find
         // a value that the OS will accept.

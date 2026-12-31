@@ -2,11 +2,15 @@
 // and renderer at a steady frame rate, without a host. The clip is a little-endian frame count,
 // the frame sizes, and then the Annex B frames themselves.
 #ifdef MOONLIGHT_DIAG
+#include "direct_udp.h"
 #include "moonlight.hpp"
 #include "stats.hpp"
 
 #include "ppapi/cpp/var_array_buffer.h"
 
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -14,6 +18,26 @@
 
 static std::vector<unsigned char> s_Clip;
 static int s_Width, s_Height, s_Fps, s_Seconds;
+int g_DiagSurface = 0;
+int g_DiagPlayerMode = 0;
+int g_DiagPacketSize = 0;
+int g_DiagSlices = 0;
+
+void MoonlightInstance::HandleDiag(int32_t callbackId, pp::VarArray args) {
+    if (args.GetLength() >= 1 && args.Get(0).is_number()) {
+        g_DiagSurface = args.Get(0).AsInt();
+    }
+    if (args.GetLength() >= 2 && args.Get(1).is_number()) {
+        g_DiagPlayerMode = args.Get(1).AsInt();
+    }
+    if (args.GetLength() >= 3 && args.Get(2).is_number()) {
+        g_DiagPacketSize = args.Get(2).AsInt();
+    }
+    if (args.GetLength() >= 4 && args.Get(3).is_number()) {
+        g_DiagSlices = args.Get(3).AsInt();
+    }
+    PostResult(callbackId, true, pp::Var());
+}
 
 void* MoonlightInstance::ReplayThreadFunc(void* context) {
     MoonlightInstance* me = (MoonlightInstance*)context;
@@ -24,7 +48,12 @@ void* MoonlightInstance::ReplayThreadFunc(void* context) {
     if (s_DrCallbacks.setup(VIDEO_FORMAT_H264, s_Width, s_Height, s_Fps, NULL, 0) == 0) {
         const uint64_t start = LiGetMillis();
         unsigned char* data = NULL;
-        for (uint32_t i = 0; i < (uint32_t)(s_Fps * s_Seconds); i++) {
+        // g_DiagPlayerMode == 3 simulates real-world desktop/gaming transitions:
+        //   0..2 s: 20 fps (static desktop), 2..7 s: 60 fps, 7..9.5 s: 2.5 s pause, 9.5..15 s: 60 fps
+        const bool transitionTest = g_DiagPlayerMode == 3;
+        uint32_t totalFrames = (uint32_t)(s_Fps * s_Seconds);
+        uint64_t nextFrameMs = start;
+        for (uint32_t i = 0; i < totalFrames; i++) {
             const uint32_t n = i % frames;
             if (n == 0) {
                 data = &s_Clip[4 + 4 * frames];
@@ -65,9 +94,31 @@ void* MoonlightInstance::ReplayThreadFunc(void* context) {
                 me->PostMessage(pp::Var(std::string("stats: ") + report));
             }
 
-            const int64_t wait = (int64_t)(start + (i + 1) * 1000 / s_Fps) - (int64_t)LiGetMillis();
-            if (wait > 0) {
-                usleep(wait * 1000);
+            if (transitionTest) {
+                if (i == 40) {
+                    // End of 2 s @ 20 fps -> switch to 60 fps
+                    nextFrameMs += 1000 / s_Fps;
+                } else if (i < 40) {
+                    nextFrameMs += 50; // 20 fps
+                } else if (i == 340) {
+                    // 5 s @ 60 fps done -> 2.5 s pause (zero frames)
+                    MoonlightInstance::ClLogMessage("PlayerDefault: [test] pausing 2500 ms at frame %u", i);
+                    nextFrameMs += 2500;
+                } else {
+                    nextFrameMs += 1000 / s_Fps;
+                }
+                if (nextFrameMs > start + (uint64_t)s_Seconds * 1000) {
+                    break;
+                }
+                const int64_t wait = (int64_t)nextFrameMs - (int64_t)LiGetMillis();
+                if (wait > 0) {
+                    usleep(wait * 1000);
+                }
+            } else {
+                const int64_t wait = (int64_t)(start + (i + 1) * 1000 / s_Fps) - (int64_t)LiGetMillis();
+                if (wait > 0) {
+                    usleep(wait * 1000);
+                }
             }
         }
         s_DrCallbacks.cleanup();
@@ -101,12 +152,114 @@ void MoonlightInstance::HandleReplay(int32_t callbackId, pp::VarArray args) {
     m_DiagPaintDelayMs = args.Get(7).AsInt();
 
     stats::Reset();
-    const bool ok = InitializeRenderingSurface(s_Width, s_Height);
+    if (m_UseVideoPlane) {
+        DeleteDecoder();
+    }
+    const bool ok = m_UseVideoPlane || InitializeRenderingSurface(s_Width, s_Height);
     if (ok) {
         pthread_t t;
         pthread_create(&t, NULL, MoonlightInstance::ReplayThreadFunc, this);
         pthread_detach(t);
     }
     PostResult(callbackId, ok, pp::Var());
+}
+
+struct DirectTestCtx {
+    MoonlightInstance* me;
+    int32_t callbackId;
+    int port;
+    int expectedCount;
+    int expectedSize;
+};
+
+static void DummyAudioCb(void* samples, uint32_t bufferSize, void* data) {
+    memset(samples, 0, bufferSize);
+    __sync_fetch_and_add((volatile int*)data, 1);
+}
+
+static void* DirectTestRecvThread(void* arg) {
+    void** pair = (void**)arg;
+    DirectUdpSocket* sock = (DirectUdpSocket*)pair[0];
+    int* out = (int*)pair[1];
+    std::vector<char> buf(65536);
+    for (;;) {
+        int n = directUdpRecvFrom(sock, &buf[0], (int)buf.size());
+        if (n <= 0) {
+            out[2] = n;
+            break;
+        }
+        out[0]++;
+        out[1] += n;
+    }
+    return NULL;
+}
+
+static void* DirectTestThread(void* arg) {
+    DirectTestCtx* ctx = (DirectTestCtx*)arg;
+    uint64_t t0 = LiGetMillis();
+    // Pass 23 MB to verify the 2 MB cap avoids the 1,280-IPC storm
+    DirectUdpSocket* sock = directUdpBind(AF_INET, NULL, 0, 23 * 1024 * 1024);
+    uint64_t bindMs = LiGetMillis() - t0;
+    if (sock == NULL) {
+        ctx->me->PostResult(ctx->callbackId, false, pp::Var("bind failed"));
+        delete ctx;
+        return NULL;
+    }
+
+    int statsOut[3] = { 0, 0, -999 };
+    void* pair[2] = { sock, statsOut };
+    pthread_t rt;
+    pthread_create(&rt, NULL, DirectTestRecvThread, pair);
+
+    struct sockaddr_in dst;
+    memset(&dst, 0, sizeof(dst));
+    dst.sin_family = AF_INET;
+    dst.sin_port = htons((uint16_t)ctx->port);
+    inet_pton(AF_INET, "127.0.0.1", &dst.sin_addr);
+    int sent = directUdpSendTo(sock, "go", 2, (const struct sockaddr*)&dst, sizeof(dst));
+
+    // Wait up to 3 s for all packets, then verify directUdpClose unblocks a waiting RecvFrom cleanly
+    uint64_t deadline = LiGetMillis() + 3000;
+    while (statsOut[0] < ctx->expectedCount && LiGetMillis() < deadline) {
+        usleep(10 * 1000);
+    }
+    usleep(50 * 1000); // Ensure RecvFrom is blocked waiting for the next packet
+    uint64_t closeT0 = LiGetMillis();
+    directUdpClose(sock);
+    pthread_join(rt, NULL);
+    uint64_t closeMs = LiGetMillis() - closeT0;
+    directUdpDestroy(sock);
+
+    // Also verify 20 ms (960-sample) pp::AudioConfig playback works on Chromium 47
+    volatile int audioTicks = 0;
+    pp::Audio audio(ctx->me, pp::AudioConfig(ctx->me, PP_AUDIOSAMPLERATE_48000, 960),
+                    DummyAudioCb, (void*)&audioTicks);
+    bool audioValid = !audio.is_null();
+    if (audioValid) {
+        audio.StartPlayback();
+        usleep(150 * 1000);
+        audio.StopPlayback();
+    }
+
+    char res[256];
+    snprintf(res, sizeof(res),
+             "{\"bindMs\":%llu,\"sent\":%d,\"rxCount\":%d,\"rxBytes\":%d,\"closeRet\":%d,\"closeMs\":%llu,\"audioValid\":%s,\"audioTicks\":%d}",
+             (unsigned long long)bindMs, sent, statsOut[0], statsOut[1], statsOut[2],
+             (unsigned long long)closeMs, audioValid ? "true" : "false", (int)audioTicks);
+    ctx->me->PostResult(ctx->callbackId, true, pp::Var(res));
+    delete ctx;
+    return NULL;
+}
+
+void MoonlightInstance::HandleTestDirect(int32_t callbackId, pp::VarArray args) {
+    DirectTestCtx* ctx = new DirectTestCtx();
+    ctx->me = this;
+    ctx->callbackId = callbackId;
+    ctx->port = args.Get(0).AsInt();
+    ctx->expectedCount = args.Get(1).AsInt();
+    ctx->expectedSize = args.Get(2).AsInt();
+    pthread_t t;
+    pthread_create(&t, NULL, DirectTestThread, ctx);
+    pthread_detach(t);
 }
 #endif

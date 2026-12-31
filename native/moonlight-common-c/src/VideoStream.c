@@ -1,4 +1,7 @@
 #include "Limelight-internal.h"
+#ifdef LC_CHROME
+#include "../../direct_udp.h"
+#endif
 
 #define FIRST_FRAME_MAX 1500
 #define FIRST_FRAME_TIMEOUT_SEC 10
@@ -7,7 +10,12 @@
 
 static RTP_VIDEO_QUEUE rtpQueue;
 
+#ifdef LC_CHROME
+static DirectUdpSocket* directRtpSocket = NULL;
+static uint64_t videoStartTimeMs;
+#else
 static SOCKET rtpSocket = INVALID_SOCKET;
+#endif
 static SOCKET firstFrameSocket = INVALID_SOCKET;
 
 static PPLT_CRYPTO_CONTEXT decryptionCtx;
@@ -16,9 +24,9 @@ static PLT_THREAD udpPingThread;
 static PLT_THREAD receiveThread;
 static PLT_THREAD decoderThread;
 
-static bool receivedDataFromPeer;
-static uint64_t firstDataTimeMs;
-static bool receivedFullFrame;
+static volatile bool receivedDataFromPeer;
+static volatile uint64_t firstDataTimeMs;
+static volatile bool receivedFullFrame;
 
 // We can't request an IDR frame until the depacketizer knows
 // that a packet was lost. This timeout bounds the time that
@@ -71,11 +79,35 @@ static void VideoPingThreadProc(void* context) {
             pingCount++;
             VideoPingPayload.sequenceNumber = BE32(pingCount);
 
+#ifdef LC_CHROME
+            directUdpSendTo(directRtpSocket, (char*)&VideoPingPayload, sizeof(VideoPingPayload), (struct sockaddr*)&saddr, AddrLen);
+#else
             sendto(rtpSocket, (char*)&VideoPingPayload, sizeof(VideoPingPayload), 0, (struct sockaddr*)&saddr, AddrLen);
+#endif
         }
         else {
+#ifdef LC_CHROME
+            directUdpSendTo(directRtpSocket, legacyPingData, sizeof(legacyPingData), (struct sockaddr*)&saddr, AddrLen);
+#else
             sendto(rtpSocket, legacyPingData, sizeof(legacyPingData), 0, (struct sockaddr*)&saddr, AddrLen);
+#endif
         }
+
+#ifdef LC_CHROME
+        if (!receivedDataFromPeer && PltGetMillis() - videoStartTimeMs >= FIRST_FRAME_TIMEOUT_SEC * 1000) {
+            Limelog("Terminating connection due to lack of video traffic\n");
+            ListenerCallbacks.connectionTerminated(ML_ERROR_NO_VIDEO_TRAFFIC);
+            break;
+        }
+#ifndef LC_FUZZING
+        if (receivedDataFromPeer && !receivedFullFrame && firstDataTimeMs != 0 &&
+                PltGetMillis() - firstDataTimeMs >= FIRST_FRAME_TIMEOUT_SEC * 1000) {
+            Limelog("Terminating connection due to lack of a successful video frame\n");
+            ListenerCallbacks.connectionTerminated(ML_ERROR_NO_VIDEO_FRAME);
+            break;
+        }
+#endif
+#endif
 
         PltSleepMsInterruptible(&udpPingThread, 500);
     }
@@ -88,8 +120,10 @@ static void VideoReceiveThreadProc(void* context) {
     char* buffer;
     char* encryptedBuffer;
     int queueStatus;
+#ifndef LC_CHROME
     bool useSelect;
     int waitingForVideoMs;
+#endif
     bool encrypted;
 
     encrypted = !!(EncryptionFeaturesEnabled & SS_ENC_VIDEO);
@@ -99,6 +133,7 @@ static void VideoReceiveThreadProc(void* context) {
     bufferSize = decryptedSize + sizeof(RTPV_QUEUE_ENTRY);
     buffer = NULL;
 
+#ifndef LC_CHROME
     if (setNonFatalRecvTimeoutMs(rtpSocket, UDP_RECV_POLL_TIMEOUT_MS) < 0) {
         // SO_RCVTIMEO failed, so use select() to wait
         useSelect = true;
@@ -107,6 +142,7 @@ static void VideoReceiveThreadProc(void* context) {
         // SO_RCVTIMEO timeout set for recv()
         useSelect = false;
     }
+#endif
 
     // Allocate a staging buffer to use for each received packet
     if (encrypted) {
@@ -121,7 +157,9 @@ static void VideoReceiveThreadProc(void* context) {
         encryptedBuffer = NULL;
     }
 
+#ifndef LC_CHROME
     waitingForVideoMs = 0;
+#endif
     while (!PltIsThreadInterrupted(&receiveThread)) {
         PRTP_PACKET packet;
 
@@ -134,6 +172,23 @@ static void VideoReceiveThreadProc(void* context) {
             }
         }
 
+#ifdef LC_CHROME
+        err = directUdpRecvFrom(directRtpSocket,
+                                encrypted ? encryptedBuffer : buffer,
+                                receiveSize);
+        if (err == 0) {
+            // Socket closed cleanly during teardown
+            break;
+        }
+        else if (err < 0) {
+            if (PltIsThreadInterrupted(&receiveThread)) {
+                break;
+            }
+            Limelog("Video Receive: directUdpRecvFrom() failed: %d\n", err);
+            ListenerCallbacks.connectionTerminated(err);
+            break;
+        }
+#else
         err = recvUdpSocket(rtpSocket,
                             encrypted ? encryptedBuffer : buffer,
                             receiveSize,
@@ -158,12 +213,16 @@ static void VideoReceiveThreadProc(void* context) {
             // Receive timed out; try again
             continue;
         }
+#endif
 
         if (!receivedDataFromPeer) {
-            receivedDataFromPeer = true;
-            Limelog("Received first video packet after %d ms\n", waitingForVideoMs);
-
             firstDataTimeMs = PltGetMillis();
+            receivedDataFromPeer = true;
+#ifdef LC_CHROME
+            Limelog("Received first video packet after %llu ms\n", (unsigned long long)(firstDataTimeMs - videoStartTimeMs));
+#else
+            Limelog("Received first video packet after %d ms\n", waitingForVideoMs);
+#endif
         }
 
 #ifndef LC_FUZZING
@@ -236,6 +295,7 @@ static void VideoReceiveThreadProc(void* context) {
         buffer = NULL;
     }
 
+#ifndef LC_CHROME
     // Network drain optimization: burst drain pending socket packets without waiting or sleeping
     while (!PltIsThreadInterrupted(&receiveThread)) {
         char* drainBuffer = buffer;
@@ -285,6 +345,7 @@ static void VideoReceiveThreadProc(void* context) {
             buffer = drainBuffer;
         }
     }
+#endif
     }
 
     if (buffer != NULL) {
@@ -343,6 +404,12 @@ void stopVideoStream(void) {
         PltInterruptThread(&decoderThread);
     }
 
+#ifdef LC_CHROME
+    if (directRtpSocket != NULL) {
+        directUdpClose(directRtpSocket);
+    }
+#endif
+
     if (firstFrameSocket != INVALID_SOCKET) {
         shutdownTcpSocket(firstFrameSocket);
     }
@@ -363,10 +430,17 @@ void stopVideoStream(void) {
         closeSocket(firstFrameSocket);
         firstFrameSocket = INVALID_SOCKET;
     }
+#ifdef LC_CHROME
+    if (directRtpSocket != NULL) {
+        directUdpDestroy(directRtpSocket);
+        directRtpSocket = NULL;
+    }
+#else
     if (rtpSocket != INVALID_SOCKET) {
         closeSocket(rtpSocket);
         rtpSocket = INVALID_SOCKET;
     }
+#endif
 
     VideoCallbacks.cleanup();
 }
@@ -386,6 +460,15 @@ int startVideoStream(void* rendererContext, int drFlags) {
         return err;
     }
 
+#ifdef LC_CHROME
+    videoStartTimeMs = PltGetMillis();
+    directRtpSocket = directUdpBind(RemoteAddr.ss_family, &LocalAddr, AddrLen,
+                                    RTP_RECV_PACKETS_BUFFERED * (StreamConfig.packetSize + MAX_RTP_HEADER_SIZE));
+    if (directRtpSocket == NULL) {
+        VideoCallbacks.cleanup();
+        return -1;
+    }
+#else
     rtpSocket = bindUdpSocket(RemoteAddr.ss_family, &LocalAddr, AddrLen,
                               RTP_RECV_PACKETS_BUFFERED * (StreamConfig.packetSize + MAX_RTP_HEADER_SIZE),
                               SOCK_QOS_TYPE_VIDEO);
@@ -393,13 +476,19 @@ int startVideoStream(void* rendererContext, int drFlags) {
         VideoCallbacks.cleanup();
         return LastSocketError();
     }
+#endif
 
     VideoCallbacks.start();
 
     err = PltCreateThread("VideoRecv", VideoReceiveThreadProc, NULL, &receiveThread);
     if (err != 0) {
         VideoCallbacks.stop();
+#ifdef LC_CHROME
+        directUdpDestroy(directRtpSocket);
+        directRtpSocket = NULL;
+#else
         closeSocket(rtpSocket);
+#endif
         VideoCallbacks.cleanup();
         return err;
     }
@@ -409,9 +498,17 @@ int startVideoStream(void* rendererContext, int drFlags) {
         if (err != 0) {
             VideoCallbacks.stop();
             PltInterruptThread(&receiveThread);
+#ifdef LC_CHROME
+            directUdpClose(directRtpSocket);
+#endif
             PltJoinThread(&receiveThread);
             PltCloseThread(&receiveThread);
+#ifdef LC_CHROME
+            directUdpDestroy(directRtpSocket);
+            directRtpSocket = NULL;
+#else
             closeSocket(rtpSocket);
+#endif
             VideoCallbacks.cleanup();
             return err;
         }
@@ -425,6 +522,9 @@ int startVideoStream(void* rendererContext, int drFlags) {
             VideoCallbacks.stop();
             stopVideoDepacketizer();
             PltInterruptThread(&receiveThread);
+#ifdef LC_CHROME
+            directUdpClose(directRtpSocket);
+#endif
             if ((VideoCallbacks.capabilities & (CAPABILITY_DIRECT_SUBMIT | CAPABILITY_PULL_RENDERER)) == 0) {
                 PltInterruptThread(&decoderThread);
             }
@@ -436,7 +536,12 @@ int startVideoStream(void* rendererContext, int drFlags) {
             if ((VideoCallbacks.capabilities & (CAPABILITY_DIRECT_SUBMIT | CAPABILITY_PULL_RENDERER)) == 0) {
                 PltCloseThread(&decoderThread);
             }
+#ifdef LC_CHROME
+            directUdpDestroy(directRtpSocket);
+            directRtpSocket = NULL;
+#else
             closeSocket(rtpSocket);
+#endif
             VideoCallbacks.cleanup();
             return LastSocketError();
         }
@@ -449,6 +554,9 @@ int startVideoStream(void* rendererContext, int drFlags) {
         VideoCallbacks.stop();
         stopVideoDepacketizer();
         PltInterruptThread(&receiveThread);
+#ifdef LC_CHROME
+        directUdpClose(directRtpSocket);
+#endif
         if ((VideoCallbacks.capabilities & (CAPABILITY_DIRECT_SUBMIT | CAPABILITY_PULL_RENDERER)) == 0) {
             PltInterruptThread(&decoderThread);
         }
@@ -460,7 +568,12 @@ int startVideoStream(void* rendererContext, int drFlags) {
         if ((VideoCallbacks.capabilities & (CAPABILITY_DIRECT_SUBMIT | CAPABILITY_PULL_RENDERER)) == 0) {
             PltCloseThread(&decoderThread);
         }
+#ifdef LC_CHROME
+        directUdpDestroy(directRtpSocket);
+        directRtpSocket = NULL;
+#else
         closeSocket(rtpSocket);
+#endif
         if (firstFrameSocket != INVALID_SOCKET) {
             closeSocket(firstFrameSocket);
             firstFrameSocket = INVALID_SOCKET;

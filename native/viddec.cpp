@@ -18,7 +18,10 @@
 
 #include "ppapi/cpp/samsung/video_decoder_samsung.h"
 
+#include "nacl_player/buffering_listener.h"
+#include "nacl_player/elementary_stream_listener.h"
 #include "nacl_player/es_data_source.h"
+#include "nacl_player/media_events_listener.h"
 #include "nacl_player/media_player.h"
 
 #include <h264_stream.h>
@@ -40,6 +43,15 @@
 // them. 4.2 covers 1080p60.
 #define MAX_SPS_LEVEL 42
 
+// Decoded pictures that may wait for their turn. Keeping two absorbs brief pairs where one picture
+// arrives slightly late and the next right behind it.
+#define MAX_WAITING_PICTURES 2
+// Drain a lingering extra queued frame after 2 seconds so it does not become permanent latency.
+#define MAX_PAINTS_WITH_BACKLOG 120
+// Request enough output picture textures so holding m_CurrentPicture + queued frames never stalls
+// the hardware decoder during slow browser swaps.
+#define MIN_DECODER_PICTURES 6
+
 namespace NaClPlayer = Samsung::NaClPlayer;
 
 static unsigned char* s_DecodeBuffer;
@@ -58,7 +70,159 @@ static std::unique_ptr<NaClPlayer::VideoElementaryStream> s_PlayerStream;
 static bool s_PlayerAttached;
 static uint64_t s_PlayerStartMs;
 static double s_LastPacketPts;
-static int32_t s_PlayerError;  // 0: this TV has no low latency player mode
+static int32_t s_PlayerError;  // 0: this TV has no supported NaCl player mode
+static int s_PlayerFps = 60;
+static bool s_PlayerDefaultMode = false;
+
+static pthread_mutex_t s_PlaneMutex = PTHREAD_MUTEX_INITIALIZER;
+static struct {
+    uint32_t generation;
+    bool ready;          // Set once OnSeekData arrives so initial packets are never flushed
+    bool playRequested;
+    bool playing;
+    bool buffering;
+    bool haveTime;
+    int bufferedFrames;
+    int framesPushed;
+    uint64_t playWallMs;
+    double playBasePts;
+    double lastTime;
+    uint64_t lastTimeWallMs;
+} s_Plane;
+
+class PlaneESListener : public NaClPlayer::ElementaryStreamListener {
+    public:
+        void OnNeedData(int32_t bytes) override {
+#ifdef MOONLIGHT_DIAG
+            if (++m_NeedCount <= 3) {
+                MoonlightInstance::ClLogMessage("PlayerDefault: OnNeedData(%d) #%d at %llu ms",
+                    bytes, m_NeedCount, (unsigned long long)(LiGetMillis() - s_PlayerStartMs));
+            }
+#else
+            (void)bytes;
+#endif
+        }
+        void OnEnoughData() override {
+#ifdef MOONLIGHT_DIAG
+            MoonlightInstance::ClLogMessage("PlayerDefault: OnEnoughData at %llu ms",
+                (unsigned long long)(LiGetMillis() - s_PlayerStartMs));
+#endif
+        }
+        void OnSeekData(NaClPlayer::TimeTicks new_position) override {
+            pthread_mutex_lock(&s_PlaneMutex);
+            s_Plane.ready = true;
+            pthread_mutex_unlock(&s_PlaneMutex);
+#ifdef MOONLIGHT_DIAG
+            MoonlightInstance::ClLogMessage("PlayerDefault: OnSeekData(%.3f) at %llu ms",
+                new_position, (unsigned long long)(LiGetMillis() - s_PlayerStartMs));
+#else
+            (void)new_position;
+#endif
+        }
+        void Reset() { m_NeedCount = 0; }
+    private:
+        int m_NeedCount = 0;
+};
+
+class PlaneBufferingListener : public NaClPlayer::BufferingListener {
+    public:
+        void OnBufferingStart() override {
+            pthread_mutex_lock(&s_PlaneMutex);
+            s_Plane.buffering = true;
+            const int pushed = s_Plane.framesPushed;
+            pthread_mutex_unlock(&s_PlaneMutex);
+#ifdef MOONLIGHT_DIAG
+            MoonlightInstance::ClLogMessage("PlayerDefault: OnBufferingStart at %llu ms (pushed %d)",
+                (unsigned long long)(LiGetMillis() - s_PlayerStartMs), pushed);
+#else
+            (void)pushed;
+#endif
+        }
+        void OnBufferingProgress(uint32_t percent) override {
+#ifdef MOONLIGHT_DIAG
+            MoonlightInstance::ClLogMessage("PlayerDefault: OnBufferingProgress %u%% at %llu ms",
+                percent, (unsigned long long)(LiGetMillis() - s_PlayerStartMs));
+#else
+            (void)percent;
+#endif
+        }
+        void OnBufferingComplete() override {
+            pthread_mutex_lock(&s_PlaneMutex);
+            s_Plane.buffering = false;
+            const bool needPlay = !s_Plane.playRequested;
+            if (needPlay) {
+                s_Plane.playRequested = true;
+            }
+            const uint32_t gen = s_Plane.generation;
+            const int pushed = s_Plane.framesPushed;
+            const double lastPts = s_LastPacketPts;
+            pthread_mutex_unlock(&s_PlaneMutex);
+
+#ifdef MOONLIGHT_DIAG
+            MoonlightInstance::ClLogMessage("PlayerDefault: OnBufferingComplete at %llu ms (pushed %d, lastPts %.3f, needPlay %d)",
+                (unsigned long long)(LiGetMillis() - s_PlayerStartMs), pushed, lastPts, needPlay ? 1 : 0);
+#else
+            (void)pushed;
+            (void)lastPts;
+#endif
+            if (needPlay && s_Player) {
+                s_Player->Play([gen](int32_t r) {
+                    bool showVideo = false;
+                    pthread_mutex_lock(&s_PlaneMutex);
+                    if (gen == s_Plane.generation && r == NaClPlayer::ErrorCodes::Success) {
+                        s_Plane.playing = true;
+                        s_Plane.playWallMs = LiGetMillis();
+                        s_Plane.playBasePts = s_LastPacketPts > 0.0 ? s_LastPacketPts : 0.0;
+                        if (!s_FirstFrameDisplayed) {
+                            s_FirstFrameDisplayed = true;
+                            showVideo = true;
+                        }
+                    }
+                    pthread_mutex_unlock(&s_PlaneMutex);
+#ifdef MOONLIGHT_DIAG
+                    MoonlightInstance::ClLogMessage("PlayerDefault: Play() -> %d at %llu ms",
+                        r, (unsigned long long)(LiGetMillis() - s_PlayerStartMs));
+#endif
+                    if (showVideo && g_Instance != NULL) {
+                        g_Instance->PostMessage(pp::Var("displayVideo"));
+                    }
+                });
+            }
+        }
+};
+
+class PlaneMediaEventsListener : public NaClPlayer::MediaEventsListener {
+    public:
+        void OnTimeUpdate(NaClPlayer::TimeTicks time) override {
+            pthread_mutex_lock(&s_PlaneMutex);
+            s_Plane.lastTime = time;
+            s_Plane.lastTimeWallMs = LiGetMillis();
+            s_Plane.haveTime = true;
+            const double pushedPts = s_LastPacketPts;
+            const int pushed = s_Plane.framesPushed;
+            pthread_mutex_unlock(&s_PlaneMutex);
+            const double lagMs = (pushedPts - time) * 1000.0;
+            stats::OnPlaneLag(lagMs >= 0.0 ? (int32_t)(lagMs + 0.5) : 0);
+#ifdef MOONLIGHT_DIAG
+            MoonlightInstance::ClLogMessage("PlayerDefault: time=%.3f pushedPts=%.3f lag=%.0f ms (pushed %d)",
+                time, pushedPts, lagMs, pushed);
+#else
+            (void)pushed;
+#endif
+        }
+        void OnEnded() override {
+#ifdef MOONLIGHT_DIAG
+            MoonlightInstance::ClLogMessage("PlayerDefault: OnEnded");
+#endif
+        }
+        void OnError(NaClPlayer::MediaPlayerError error) override {
+            MoonlightInstance::ClLogMessage("Video plane: player error %d", (int)error);
+        }
+};
+
+static PlaneESListener s_PlaneESListener;
+static PlaneBufferingListener s_PlaneBufferingListener;
+static PlaneMediaEventsListener s_PlaneMediaEventsListener;
 
 // Runs a function on another thread and waits for it. Never call this from the main thread.
 class Waiter {
@@ -104,9 +268,21 @@ struct PlayerWork {
 };
 
 static void DestroyPlayer() {
+    pthread_mutex_lock(&s_PlaneMutex);
+    s_Plane.generation++;
+    s_Plane.ready = false;
+    s_Plane.playRequested = false;
+    s_Plane.playing = false;
+    s_Plane.buffering = false;
+    pthread_mutex_unlock(&s_PlaneMutex);
+
     if (s_PlayerAttached) {
         s_Player->Stop();
         s_PlayerAttached = false;
+    }
+    if (s_Player) {
+        s_Player->SetBufferingListener((NaClPlayer::BufferingListener*)nullptr);
+        s_Player->SetMediaEventsListener((NaClPlayer::MediaEventsListener*)nullptr);
     }
 
     // AttachDataSource() has no counterpart. Destroying the source and player releases it.
@@ -117,23 +293,54 @@ static void DestroyPlayer() {
 
 static int CreatePlayer(int width, int height, int fps) {
     s_PlayerError = 0;
+    s_PlayerFps = fps > 0 ? fps : 60;
+    s_PlaneESListener.Reset();
+
+    pthread_mutex_lock(&s_PlaneMutex);
+    s_Plane.generation++;
+    s_Plane.ready = false;
+    s_Plane.playRequested = false;
+    s_Plane.playing = false;
+    s_Plane.buffering = false;
+    s_Plane.haveTime = false;
+    s_Plane.bufferedFrames = 0;
+    s_Plane.framesPushed = 0;
+    s_Plane.playWallMs = 0;
+    s_Plane.playBasePts = 0.0;
+    s_Plane.lastTime = 0.0;
+    s_Plane.lastTimeWallMs = 0;
+    s_LastPacketPts = -1.0;
+    pthread_mutex_unlock(&s_PlaneMutex);
+
+    // Prefer Samsung's low latency player mode when the TV supports it, otherwise fall back to
+    // MediaPlayerModeDefault (guaranteed on Tizen 3.0 sets like MU6070, ~4-frame / 55 ms buffer
+    // on the hardware video plane at ~7% TV CPU).
+    s_PlayerDefaultMode = false;
     s_Player.reset(new NaClPlayer::MediaPlayer(NaClPlayer::MediaPlayer::BindPlayerToDisplay,
                                                NaClPlayer::MediaPlayer::MediaPlayerModeLowLatency));
     if (!s_Player->IsValid()) {
-        MoonlightInstance::ClLogMessage("Video plane: low latency player is not supported by this TV");
-        return -1;
+        s_PlayerDefaultMode = true;
+        s_Player.reset(new NaClPlayer::MediaPlayer(NaClPlayer::MediaPlayer::BindPlayerToDisplay,
+                                                   NaClPlayer::MediaPlayer::MediaPlayerModeDefault));
+        if (!s_Player->IsValid()) {
+            MoonlightInstance::ClLogMessage("Video plane: NaCl MediaPlayer is not supported by this TV");
+            return -1;
+        }
+        s_Player->SetBufferingListener(&s_PlaneBufferingListener);
+        s_Player->SetMediaEventsListener(&s_PlaneMediaEventsListener);
     }
 
     s_PlayerDataSource.reset(new NaClPlayer::ESDataSource());
     s_PlayerStream.reset(new NaClPlayer::VideoElementaryStream());
 
-    int32_t err = s_PlayerDataSource->AddStream<NaClPlayer::VideoElementaryStream>(*s_PlayerStream, nullptr);
+    int32_t err = s_PlayerDataSource->AddStream<NaClPlayer::VideoElementaryStream>(
+        *s_PlayerStream, s_PlayerDefaultMode ? &s_PlaneESListener : nullptr);
     if (err == NaClPlayer::ErrorCodes::Success) {
         s_PlayerStream->SetVideoCodecType(NaClPlayer::VIDEOCODEC_TYPE_H264);
         s_PlayerStream->SetVideoCodecProfile(NaClPlayer::VIDEOCODEC_PROFILE_H264_HIGH);
         s_PlayerStream->SetVideoFrameFormat(NaClPlayer::VIDEOFRAME_FORMAT_I420);
         s_PlayerStream->SetVideoFrameSize(NaClPlayer::Size(width, height));
-        s_PlayerStream->SetFrameRate(NaClPlayer::Rational(fps, 1));
+        s_PlayerStream->SetFrameRate(NaClPlayer::Rational(s_PlayerFps, 1));
         err = s_PlayerStream->InitializeDone();
     }
     if (err == NaClPlayer::ErrorCodes::Success) {
@@ -141,6 +348,13 @@ static int CreatePlayer(int width, int height, int fps) {
         s_PlayerAttached = err == NaClPlayer::ErrorCodes::Success;
     }
     if (err == NaClPlayer::ErrorCodes::Success) {
+        s_PlayerStartMs = LiGetMillis();
+        if (s_PlayerDefaultMode) {
+            // In MediaPlayerModeDefault, Play() must be called after OnBufferingComplete().
+            MoonlightInstance::ClLogMessage("Video plane: using default player mode (%dx%d@%d)",
+                                            width, height, s_PlayerFps);
+            return 0;
+        }
         err = s_Player->Play();
     }
     if (err != NaClPlayer::ErrorCodes::Success) {
@@ -149,8 +363,6 @@ static int CreatePlayer(int width, int height, int fps) {
         return -1;
     }
 
-    s_PlayerStartMs = LiGetMillis();
-    s_LastPacketPts = -1.0;
     return 0;
 }
 
@@ -179,18 +391,49 @@ static int RunOnPlayerThread(pp::SimpleThread* thread, bool setup, int width, in
 }
 
 static int SubmitToPlayer(PDECODE_UNIT decodeUnit, unsigned int length) {
-    // Timestamps live in the player's running time, which started at Play(). Stamping frames
-    // with "now" means they are never considered late (and dropped) nor early (and held back).
-    double pts = (LiGetMillis() - s_PlayerStartMs) / 1000.0;
-    if (pts <= s_LastPacketPts) {
-        pts = s_LastPacketPts + 0.001;
+    double pts;
+    if (s_PlayerDefaultMode) {
+        // Wait for the player's initial OnSeekData(0.000) so the first IDR keyframe is never flushed.
+        uint64_t waitStart = LiGetMillis();
+        for (;;) {
+            pthread_mutex_lock(&s_PlaneMutex);
+            const bool ready = s_Plane.ready;
+            pthread_mutex_unlock(&s_PlaneMutex);
+            if (ready || LiGetMillis() - waitStart >= 500) {
+                break;
+            }
+            usleep(1000);
+        }
+
+        const uint64_t nowMs = LiGetMillis();
+        pthread_mutex_lock(&s_PlaneMutex);
+        if (!s_Plane.playing) {
+            // Pack initial buffering frames at nominal frame cadence so even a slow static desktop
+            // start (~20 fps) doesn't lock in 170+ ms of permanent latency once 60 fps begins.
+            pts = s_Plane.bufferedFrames * (1.0 / s_PlayerFps);
+            s_Plane.bufferedFrames++;
+        } else {
+            pts = s_Plane.playBasePts + (nowMs - s_Plane.playWallMs) / 1000.0;
+        }
+        if (pts <= s_LastPacketPts) {
+            pts = s_LastPacketPts + 0.001;
+        }
+        s_LastPacketPts = pts;
+        pthread_mutex_unlock(&s_PlaneMutex);
+    } else {
+        // Timestamps live in the player's running time, which started at Play(). Stamping frames
+        // with "now" means they are never considered late (and dropped) nor early (and held back).
+        pts = (LiGetMillis() - s_PlayerStartMs) / 1000.0;
+        if (pts <= s_LastPacketPts) {
+            pts = s_LastPacketPts + 0.001;
+        }
+        s_LastPacketPts = pts;
     }
-    s_LastPacketPts = pts;
 
     NaClPlayer::ESPacket packet;
     packet.pts = pts;
     packet.dts = pts;
-    packet.duration = 0;
+    packet.duration = s_PlayerDefaultMode ? (1.0 / s_PlayerFps) : 0;
     packet.is_key_frame = decodeUnit->frameType == FRAME_TYPE_IDR;
     packet.size = length;
     packet.buffer = s_DecodeBuffer;
@@ -204,7 +447,11 @@ static int SubmitToPlayer(PDECODE_UNIT decodeUnit, unsigned int length) {
         return DR_NEED_IDR;
     }
 
-    if (!s_FirstFrameDisplayed) {
+    if (s_PlayerDefaultMode) {
+        pthread_mutex_lock(&s_PlaneMutex);
+        s_Plane.framesPushed++;
+        pthread_mutex_unlock(&s_PlaneMutex);
+    } else if (!s_FirstFrameDisplayed) {
         s_FirstFrameDisplayed = true;
         g_Instance->PostMessage(pp::Var("displayVideo"));
     }
@@ -293,29 +540,46 @@ bool MoonlightInstance::InitializeRenderingSurface(int width, int height) {
         return false;
     }
 
-    const int32_t contextAttributes[] = {
-        PP_GRAPHICS3DATTRIB_ALPHA_SIZE,     0,
-        PP_GRAPHICS3DATTRIB_BLUE_SIZE,      8,
-        PP_GRAPHICS3DATTRIB_GREEN_SIZE,     8,
-        PP_GRAPHICS3DATTRIB_RED_SIZE,       8,
-        PP_GRAPHICS3DATTRIB_DEPTH_SIZE,     0,
-        PP_GRAPHICS3DATTRIB_STENCIL_SIZE,   0,
-        PP_GRAPHICS3DATTRIB_SAMPLES,        0,
-        PP_GRAPHICS3DATTRIB_SAMPLE_BUFFERS, 0,
-        PP_GRAPHICS3DATTRIB_WIDTH,          width,
-        PP_GRAPHICS3DATTRIB_HEIGHT,         height,
-        // By default the browser copies the whole picture at every swap to preserve it, which costs an
-        // MU6070 almost half of its frames. It only listens to this here: SetAttribs() does nothing.
-        PP_GRAPHICS3DATTRIB_SWAP_BEHAVIOR,  PP_GRAPHICS3DATTRIB_BUFFER_DESTROYED,
-        PP_GRAPHICS3DATTRIB_NONE
+    int32_t contextAttributes[32];
+    int attrIdx = 0;
+    auto pushAttr = [&](int32_t k, int32_t v) {
+        contextAttributes[attrIdx++] = k;
+        contextAttributes[attrIdx++] = v;
     };
+    pushAttr(PP_GRAPHICS3DATTRIB_ALPHA_SIZE,     0);
+    pushAttr(PP_GRAPHICS3DATTRIB_BLUE_SIZE,      8);
+    pushAttr(PP_GRAPHICS3DATTRIB_GREEN_SIZE,     8);
+    pushAttr(PP_GRAPHICS3DATTRIB_RED_SIZE,       8);
+    pushAttr(PP_GRAPHICS3DATTRIB_DEPTH_SIZE,     0);
+    pushAttr(PP_GRAPHICS3DATTRIB_STENCIL_SIZE,   0);
+    pushAttr(PP_GRAPHICS3DATTRIB_SAMPLES,        0);
+    pushAttr(PP_GRAPHICS3DATTRIB_SAMPLE_BUFFERS, 0);
+    pushAttr(PP_GRAPHICS3DATTRIB_WIDTH,          width);
+    pushAttr(PP_GRAPHICS3DATTRIB_HEIGHT,         height);
+    // By default the browser copies the whole picture at every swap to preserve it, which costs an
+    // MU6070 almost half of its frames. It only listens to this here: SetAttribs() does nothing.
+    pushAttr(PP_GRAPHICS3DATTRIB_SWAP_BEHAVIOR,  PP_GRAPHICS3DATTRIB_BUFFER_DESTROYED);
+#ifdef MOONLIGHT_DIAG
+    if (g_DiagSurface & 1) {
+        pushAttr(PP_GRAPHICS3DATTRIB_FULLSCREEN_SAMSUNG, PP_TRUE);
+    }
+    if (g_DiagSurface & 2) {
+        pushAttr(PP_GRAPHICS3DATTRIB_SINGLE_BUFFER, PP_TRUE);
+    }
+#endif
+    contextAttributes[attrIdx++] = PP_GRAPHICS3DATTRIB_NONE;
     m_Graphics3D = pp::Graphics3D(this, contextAttributes);
+#ifdef MOONLIGHT_DIAG
+    ClLogMessage("Graphics3D(diag=%d) -> %s", g_DiagSurface, m_Graphics3D.is_null() ? "NULL" : "OK");
+#endif
     if (m_Graphics3D.is_null()) {
         ClDisplayMessage("Unable to create OpenGL context");
         return false;
     }
 
-    m_HasNextPicture = false;
+    m_WaitingPictures.clear();
+    m_PaintsWithBacklog = 0;
+    m_FrontIsDrawn = false;
     m_IsPainting = false;
     s_LastTextureTarget = 0;
     m_SurfaceWidth = width;
@@ -395,16 +659,20 @@ void MoonlightInstance::DeleteDecoder() {
     delete m_VideoDecoder;
     m_VideoDecoder = NULL;
     m_DecoderFailed = false;
-    m_HasNextPicture = false;
+    m_WaitingPictures.clear();
+    m_PaintsWithBacklog = 0;
+    m_FrontIsDrawn = false;
     m_IsPainting = false;
     ReleaseRenderingSurface();
 }
 
 void MoonlightInstance::ParkDecoder(int32_t result, void* waiter) {
     // A picture that is being painted right now goes back in PaintFinished()
-    if (m_HasNextPicture) {
-        m_VideoDecoder->RecyclePicture(m_NextPicture);
-        m_HasNextPicture = false;
+    m_FrontIsDrawn = false;
+    m_PaintsWithBacklog = 0;
+    while (!m_WaitingPictures.empty()) {
+        m_VideoDecoder->RecyclePicture(m_WaitingPictures.front());
+        m_WaitingPictures.pop_front();
     }
     ((Waiter*)waiter)->Signal(0);
 }
@@ -416,6 +684,13 @@ void MoonlightInstance::DispatchGetPicture(int32_t unused) {
     }
 }
 
+void MoonlightInstance::SkipOldestPicture() {
+    m_FrontIsDrawn = false;
+    m_VideoDecoder->RecyclePicture(m_WaitingPictures.front());
+    m_WaitingPictures.pop_front();
+    stats::OnFrameSkipped();
+}
+
 void MoonlightInstance::PictureReady(int32_t result, PP_VideoPicture picture) {
     if (result != PP_OK || m_VideoDecoder == NULL) {
         return;
@@ -424,18 +699,19 @@ void MoonlightInstance::PictureReady(int32_t result, PP_VideoPicture picture) {
     // Decode IDs are the low 32 bits of the submission time
     stats::OnFrameDecoded((uint32_t)LiGetMillis() - picture.decode_id);
 
-    // Latest frame wins: drop a picture that the renderer hasn't gotten around to
-    if (m_HasNextPicture) {
-        m_VideoDecoder->RecyclePicture(m_NextPicture);
-        stats::OnFrameSkipped();
+    // Pictures don't arrive evenly: occasionally one is late and the next follows immediately.
+    // Buffering up to two absorbs those pairs without losing a refresh.
+    m_WaitingPictures.push_back(picture);
+    if (m_WaitingPictures.size() > MAX_WAITING_PICTURES) {
+        SkipOldestPicture();
     }
-    m_NextPicture = picture;
-    m_HasNextPicture = true;
 
     DispatchGetPicture(0);
 
     if (!m_IsPainting) {
         PaintPicture();
+    } else {
+        DrawAhead();
     }
 }
 
@@ -458,20 +734,11 @@ void MoonlightInstance::PresentPicture() {
     m_Compositor.CommitLayers(m_CallbackFactory.NewCallback(&MoonlightInstance::PAINT_FINISHED));
 }
 
-void MoonlightInstance::PaintPicture() {
-    m_CurrentPicture = m_NextPicture;
-    m_HasNextPicture = false;
-    s_PaintStartMs = LiGetMillis();
-
-    if (m_UseCompositor) {
-        PresentPicture();
-        return;
-    }
-
+bool MoonlightInstance::DrawPicture(const PP_VideoPicture& picture) {
     Shader* shader;
     const char* fragmentShader;
     float scaleX = 1.0f, scaleY = 1.0f;
-    switch (m_CurrentPicture.texture_target) {
+    switch (picture.texture_target) {
         case GL_TEXTURE_2D:
             shader = &m_Texture2DShader;
             fragmentShader = k_FragmentShader2D;
@@ -479,23 +746,19 @@ void MoonlightInstance::PaintPicture() {
         case GL_TEXTURE_RECTANGLE_ARB:
             shader = &m_RectangleArbShader;
             fragmentShader = k_FragmentShaderRectangle;
-            scaleX = m_CurrentPicture.texture_size.width;
-            scaleY = m_CurrentPicture.texture_size.height;
+            scaleX = picture.texture_size.width;
+            scaleY = picture.texture_size.height;
             break;
         case GL_TEXTURE_EXTERNAL_OES:
             shader = &m_ExternalOesShader;
             fragmentShader = k_FragmentShaderExternal;
             break;
         default:
-            // Recycle bogus pictures immediately
-            m_VideoDecoder->RecyclePicture(m_CurrentPicture);
-            return;
+            return false;
     }
 
-    m_IsPainting = true;
-
     // Only touch GL state that changed since the last picture
-    const bool targetChanged = m_CurrentPicture.texture_target != s_LastTextureTarget;
+    const bool targetChanged = picture.texture_target != s_LastTextureTarget;
     if (targetChanged) {
         if (!shader->program) {
             *shader = CreateProgram(k_VertexShader, fragmentShader);
@@ -503,17 +766,69 @@ void MoonlightInstance::PaintPicture() {
         glUseProgram(shader->program);
         glUniform2f(shader->texcoord_scale_location, scaleX, scaleY);
         glActiveTexture(GL_TEXTURE0);
-        s_LastTextureTarget = m_CurrentPicture.texture_target;
+        s_LastTextureTarget = picture.texture_target;
     }
     // Always, because a new stream may bring new textures under the same names
-    glBindTexture(m_CurrentPicture.texture_target, m_CurrentPicture.texture_id);
+    glBindTexture(picture.texture_target, picture.texture_id);
 
     // The quad covers everything, but clearing tells tile based GPUs (like this TV's Mali) that
     // they don't have to load the previous contents.
     glClear(GL_COLOR_BUFFER_BIT);
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    return true;
+}
 
+void MoonlightInstance::DrawAhead() {
+    if (m_UseCompositor || m_FrontIsDrawn || !m_IsPainting || m_WaitingPictures.empty()) {
+        return;
+    }
+#ifdef MOONLIGHT_DIAG
+    if (g_DiagSurface & 2) {
+        return;
+    }
+#endif
+    if (DrawPicture(m_WaitingPictures.front())) {
+        glFlush();
+        m_FrontIsDrawn = true;
+    }
+}
+
+void MoonlightInstance::PaintPicture() {
+    // Every picture that stays behind in the queue is a frame of delay. Drop it once it hasn't
+    // been needed for a while.
+    if (m_WaitingPictures.size() < 2) {
+        m_PaintsWithBacklog = 0;
+    } else if (++m_PaintsWithBacklog >= MAX_PAINTS_WITH_BACKLOG) {
+        SkipOldestPicture();
+        m_PaintsWithBacklog = 0;
+    }
+
+    m_CurrentPicture = m_WaitingPictures.front();
+    m_WaitingPictures.pop_front();
+    s_PaintStartMs = LiGetMillis();
+
+    if (m_UseCompositor) {
+        PresentPicture();
+        return;
+    }
+
+    if (m_FrontIsDrawn) {
+        m_FrontIsDrawn = false;
+        m_IsPainting = true;
+        m_Graphics3D.SwapBuffers(m_CallbackFactory.NewCallback(&MoonlightInstance::PAINT_FINISHED));
+        DrawAhead();
+        return;
+    }
+
+    if (!DrawPicture(m_CurrentPicture)) {
+        // Recycle bogus pictures immediately
+        m_VideoDecoder->RecyclePicture(m_CurrentPicture);
+        return;
+    }
+
+    m_IsPainting = true;
     m_Graphics3D.SwapBuffers(m_CallbackFactory.NewCallback(&MoonlightInstance::PAINT_FINISHED));
+    DrawAhead();
 }
 
 void MoonlightInstance::PaintFinished(int32_t result) {
@@ -535,7 +850,7 @@ void MoonlightInstance::PaintFinished(int32_t result) {
         m_VideoDecoder->RecyclePicture(m_CurrentPicture);
     }
 
-    if (m_HasNextPicture) {
+    if (!m_WaitingPictures.empty()) {
         PaintPicture();
     }
 }
@@ -633,10 +948,13 @@ int MoonlightInstance::VidDecSetup(int videoFormat, int width, int height, int r
 #ifdef MOONLIGHT_DIAG
                                                      // The desktop test rig has no hardware H.264
                                                      PP_HARDWAREACCELERATION_WITHFALLBACK,
+                                                     (g_DiagSurface & 4) ? MIN_DECODER_PICTURES : 0,
+                                                     pp::BlockUntilComplete());
 #else
                                                      PP_HARDWAREACCELERATION_ONLY,
+                                                     0,
+                                                     pp::BlockUntilComplete());
 #endif
-                                                     0, pp::BlockUntilComplete());
         if (err == PP_OK) {
             s_LowLatencyModeRejected = s_LowLatencyModeRejected || (lowLatencyFailed && !lowLatencyMode);
             break;

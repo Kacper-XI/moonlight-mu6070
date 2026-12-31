@@ -13,6 +13,7 @@ struct Counter {
 
 Counter s_Received, s_Lost, s_Bytes, s_Decoded, s_DecodeMs, s_Rendered, s_Skipped;
 Counter s_PaintMs, s_HostFrames, s_HostTenthsMs, s_AssemblyMs, s_AudioLost, s_AudioGaps, s_AudioSkipped;
+volatile int32_t s_PlaneLagMs = -1;
 volatile bool s_Enabled;
 int s_LastFrameNumber;
 uint64_t s_WindowStartMs;
@@ -32,6 +33,7 @@ void SetEnabled(bool enabled) {
 void Reset() {
     s_LastFrameNumber = 0;
     s_WindowStartMs = 0;
+    s_PlaneLagMs = -1;
 }
 
 void OnFrameReceived(int frameNumber, uint32_t bytes, uint16_t hostLatencyTenthsMs, uint32_t assemblyMs) {
@@ -59,6 +61,7 @@ void OnFrameRendered(uint32_t paintMs) {
 }
 
 void OnFrameSkipped() { s_Skipped.Add(1); }
+void OnPlaneLag(int32_t lagMs) { s_PlaneLagMs = lagMs; }
 void OnAudioLost() { s_AudioLost.Add(1); }
 void OnAudioGap() { s_AudioGaps.Add(1); }
 void OnAudioSkipped() { s_AudioSkipped.Add(1); }
@@ -91,11 +94,12 @@ bool MaybeFormat(uint64_t nowMs, char* buf, size_t len) {
     snprintf(buf, len,
              "{\"rx\":%.1f,\"lost\":%u,\"mbps\":%.1f,\"decoded\":%.1f,\"decodeMs\":%.1f,"
              "\"rendered\":%.1f,\"skipped\":%u,\"paintMs\":%.1f,\"hostMs\":%.1f,\"assemblyMs\":%.1f,"
-             "\"rtt\":%d,\"rttVar\":%u,\"audioLost\":%u,\"audioGaps\":%u,\"audioSkipped\":%u}",
+             "\"rtt\":%d,\"rttVar\":%u,\"audioLost\":%u,\"audioGaps\":%u,\"audioSkipped\":%u,\"planeLagMs\":%d}",
              received / seconds, lost, bytes * 8 / seconds / 1000000.0,
              decoded / seconds, Average(decodeMs, decoded),
              rendered / seconds, skipped, Average(paintMs, rendered), Average(hostTenths, hostFrames) / 10.0,
-             Average(assemblyMs, received), haveRtt ? (int)rtt : -1, rttVariance, audioLost, audioGaps, audioSkipped);
+             Average(assemblyMs, received), haveRtt ? (int)rtt : -1, rttVariance, audioLost, audioGaps, audioSkipped,
+             (int)s_PlaneLagMs);
     return true;
 }
 

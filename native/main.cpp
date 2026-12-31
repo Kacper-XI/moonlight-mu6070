@@ -42,7 +42,8 @@ MoonlightInstance::MoonlightInstance(PP_Instance instance) :
         m_DecoderWantedLowLatency(false),
         m_DecoderIsLowLatency(false),
         m_PictureGeneration(0),
-        m_HasNextPicture(false),
+        m_PaintsWithBacklog(0),
+        m_FrontIsDrawn(false),
         m_IsPainting(false),
         m_OpusDecoder(NULL),
         m_MouseLocked(false),
@@ -196,14 +197,14 @@ void* MoonlightInstance::InputThreadFunc(void* context) {
     char report[512];
 
     while (me->m_Running) {
-        me->PollGamepads();
-        me->ReportMouseMovement();
+        const bool active = me->PollGamepads() | me->ReportMouseMovement();
 
         if (stats::MaybeFormat(LiGetMillis(), report, sizeof(report))) {
             me->PostMessage(pp::Var(std::string("stats: ") + report));
         }
 
-        usleep(5 * 1000);
+        // Poll at 200 Hz when a TV-attached controller or mouse is active, 40 Hz while idle
+        usleep(active ? 5 * 1000 : 25 * 1000);
     }
 
     return NULL;
@@ -275,8 +276,20 @@ void MoonlightInstance::HandleStartStream(int32_t callbackId, pp::VarArray args)
     // these, although the network splits them up. Streams from outside of the local network are
     // limited to small ones by moonlight-common-c.
     m_StreamConfig.packetSize = 5568;
+#ifdef MOONLIGHT_DIAG
+    if (g_DiagPacketSize > 0) {
+        m_StreamConfig.packetSize = g_DiagPacketSize;
+    }
+    if (g_DiagSlices > 0) {
+        s_DrCallbacks.capabilities = CAPABILITY_SLICES_PER_FRAME(g_DiagSlices);
+    } else {
+        s_DrCallbacks.capabilities = CAPABILITY_SLICES_PER_FRAME(4);
+    }
+#endif
     m_StreamConfig.supportedVideoFormats = VIDEO_FORMAT_H264;
-    m_StreamConfig.encryptionFlags = ENCFLG_AUDIO;
+    // Skip per-packet audio AES-CBC on LAN unless the host explicitly requests it (SdpGenerator
+    // still honors host-required encryption automatically).
+    m_StreamConfig.encryptionFlags = ENCFLG_NONE;
 
     HexStringToBytes(args.Get(5).AsString(), m_StreamConfig.remoteInputAesKey,
                      sizeof(m_StreamConfig.remoteInputAesKey));
@@ -341,6 +354,10 @@ void MoonlightInstance::HandleMessage(const pp::Var& message) {
 #ifdef MOONLIGHT_DIAG
     } else if (method == "replay") {
         HandleReplay(callbackId, params);
+    } else if (method == "diag") {
+        HandleDiag(callbackId, params);
+    } else if (method == "testDirect") {
+        HandleTestDirect(callbackId, params);
 #endif
     } else if (method == "stopRequest") {
         HandleStopStream(callbackId);

@@ -4,7 +4,7 @@
 
 #include <assert.h>
 
-#define MAX_FRAME_SIZE 480 // 10 ms at 48 kHz
+#define MAX_FRAME_SIZE 960 // 20 ms at 48 kHz
 
 // Written by AudDecDecodeAndPlaySample, read by AudioPlayerSampleCallback. The framework guarantees
 // that each of them only ever runs on one thread at a time.
@@ -32,6 +32,10 @@ int MoonlightInstance::AudDecInit(int audioConfiguration, POPUS_MULTISTREAM_CONF
 
     s_Sound.Reset();
     s_FrameSize = opusConfig->samplesPerFrame;
+    if (s_FrameSize <= 0 || s_FrameSize > MAX_FRAME_SIZE) {
+        ClLogMessage("Unsupported audio frame size: %d", s_FrameSize);
+        return -1;
+    }
 
     g_Instance->m_OpusDecoder = opus_multistream_decoder_create(opusConfig->sampleRate,
                                                                 opusConfig->channelCount,
@@ -69,7 +73,7 @@ void MoonlightInstance::AudDecDecodeAndPlaySample(char* sampleData, int sampleLe
 
     const int frames = opus_multistream_decode(g_Instance->m_OpusDecoder,
                                                (unsigned char*)sampleData, sampleLength,
-                                               s_Decoded, s_FrameSize, 0);
+                                               s_Decoded, MAX_FRAME_SIZE, 0);
     if (frames > 0) {
         s_Sound.Write(s_Decoded, frames);
     }
@@ -81,6 +85,6 @@ AUDIO_RENDERER_CALLBACKS MoonlightInstance::s_ArCallbacks = {
     .stop = NULL,
     .cleanup = MoonlightInstance::AudDecCleanup,
     .decodeAndPlaySample = MoonlightInstance::AudDecDecodeAndPlaySample,
-    // The second one asks for packets of 10 ms instead of 5 ms, which halves their number
-    .capabilities = CAPABILITY_DIRECT_SUBMIT | CAPABILITY_SLOW_OPUS_DECODER
+    // Ask for 20 ms Opus packets instead of 5 ms/10 ms, cutting audio IPC packets by 4x/2x
+    .capabilities = CAPABILITY_DIRECT_SUBMIT | CAPABILITY_SLOW_OPUS_DECODER | CAPABILITY_SUPPORTS_ARBITRARY_AUDIO_DURATION
 };

@@ -54,6 +54,8 @@
         if (!plane) {
             lines.push('Decoder    ' + s.decoded.toFixed(1) + ' fps, ' + s.decodeMs.toFixed(1) + ' ms, ' + current.decoderMode);
             lines.push('Shown      ' + s.rendered.toFixed(1) + ' fps, ' + s.paintMs.toFixed(1) + ' ms, ' + s.skipped + ' skipped');
+        } else if (typeof s.planeLagMs === 'number' && s.planeLagMs >= 0) {
+            lines.push('Player     ' + s.planeLagMs + ' ms buffer');
         }
         lines.push('PC encode  ' + (s.hostMs ? s.hostMs.toFixed(1) + ' ms' : 'n/a'));
         lines.push('Network    ' + (s.rtt >= 0 ? s.rtt + ' ms round trip, ' : '') + s.assemblyMs.toFixed(1) + ' ms per frame');
@@ -160,10 +162,26 @@
     var lastPads = '';
 
     function forwardGamepads() {
-        var pads = navigator.getGamepads ? navigator.getGamepads() : [];
+        var pads = navigator.getGamepads ? navigator.getGamepads() : null;
+        var anyConnected = false;
+        var i;
+        var pad;
+        for (i = 0; i < 4; i++) {
+            pad = pads && pads[i];
+            if (pad && pad.connected !== false) {
+                anyConnected = true;
+                break;
+            }
+        }
+        if (!anyConnected) {
+            if (lastPads === '') return;
+            lastPads = '';
+            ML.native.post('gamepads', [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+            return;
+        }
         var message = [];
-        for (var i = 0; i < 4; i++) {
-            var pad = pads[i];
+        for (i = 0; i < 4; i++) {
+            pad = pads[i];
             if (!pad || pad.connected === false) {
                 message.push(0, 0, 0);
                 continue;

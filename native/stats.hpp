@@ -14,6 +14,7 @@ void OnFrameReceived(int frameNumber, uint32_t bytes, uint16_t hostLatencyTenths
 void OnFrameDecoded(uint32_t decodeMs);
 void OnFrameRendered(uint32_t paintMs);
 void OnFrameSkipped();
+void OnPlaneLag(int32_t lagMs);  // Player buffer lag in Direct (video plane) mode
 void OnAudioLost();     // Never arrived
 void OnAudioGap();      // Arrived too late, so there was silence
 void OnAudioSkipped();  // Piled up, so some of it was left out

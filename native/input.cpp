@@ -152,10 +152,12 @@ static uint32_t GetTranslatedKeyCode(const pp::KeyboardInputEvent& event) {
     return event.GetKeyCode();
 }
 
-void MoonlightInstance::ReportMouseMovement() {
+bool MoonlightInstance::ReportMouseMovement() {
+    bool sent = false;
     if (m_MouseDeltaX != 0 || m_MouseDeltaY != 0) {
         LiSendMouseMoveEvent(m_MouseDeltaX, m_MouseDeltaY);
         m_MouseDeltaX = m_MouseDeltaY = 0;
+        sent = true;
     } else if (m_MousePositionX != 0 || m_MousePositionY != 0) {
         // Clamp the input coordinates to the plugin area
         short x = MIN(MAX(m_MousePositionX, 0), m_PluginRect.width());
@@ -163,13 +165,16 @@ void MoonlightInstance::ReportMouseMovement() {
         LiSendMousePositionEvent(x, y, m_PluginRect.width(), m_PluginRect.height());
         m_MousePositionX = 0;
         m_MousePositionY = 0;
+        sent = true;
     }
     if (m_AccumulatedTicks != 0) {
         // We can have fractional ticks here, so multiply by WHEEL_DELTA
         // to get actual scroll distance and use the high-res variant.
         LiSendHighResScrollEvent(m_AccumulatedTicks * 120);
         m_AccumulatedTicks = 0;
+        sent = true;
     }
+    return sent;
 }
 
 bool MoonlightInstance::HandleInputEvent(const pp::InputEvent& event) {

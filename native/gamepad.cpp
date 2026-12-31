@@ -143,7 +143,7 @@ void MoonlightInstance::ResetGamepads() {
     pthread_mutex_unlock(&s_PagePadsMutex);
 }
 
-void MoonlightInstance::PollGamepads() {
+bool MoonlightInstance::PollGamepads() {
     PadSample pads[MAX_GAMEPADS];
     memset(pads, 0, sizeof(pads));
     bool anyConnected = false;
@@ -227,4 +227,5 @@ void MoonlightInstance::PollGamepads() {
         PostMessage(pp::Var("menuChord"));
     }
     s_ChordHeld = chordHeld;
+    return mask != 0;
 }

@@ -25,6 +25,7 @@
 
 #include "nacl_io/nacl_io.h"
 
+#include <deque>
 #include <pthread.h>
 #include <stdint.h>
 #include <string>
@@ -72,12 +73,12 @@ class MoonlightInstance : public pp::Instance, public pp::MouseLock {
 
         // Input
         bool HandleInputEvent(const pp::InputEvent& event);
-        void ReportMouseMovement();
+        bool ReportMouseMovement();
         void MouseLockLost();
         void DidLockMouse(int32_t result);
         void LockMouseOrJustCaptureInput();
         void UnlockMouseOrJustReleaseInput();
-        void PollGamepads();
+        bool PollGamepads();
         static void ResetGamepads();
         static void SetGamepadsPaused(bool paused);
 
@@ -116,7 +117,10 @@ class MoonlightInstance : public pp::Instance, public pp::MouseLock {
         void ReleaseRenderingSurface();
         void DispatchGetPicture(int32_t unused);
         void PictureReady(int32_t result, PP_VideoPicture picture);
+        void SkipOldestPicture();
         void PaintPicture();
+        bool DrawPicture(const PP_VideoPicture& picture);
+        void DrawAhead();
         void PresentPicture();
         void PictureReleased(int32_t result, PP_VideoPicture picture, uint32_t generation);
         void PaintFinished(int32_t result);
@@ -128,6 +132,8 @@ class MoonlightInstance : public pp::Instance, public pp::MouseLock {
 #ifdef MOONLIGHT_DIAG
         // Feeds a recorded clip through the decoder and renderer, without a host
         void HandleReplay(int32_t callbackId, pp::VarArray args);
+        void HandleDiag(int32_t callbackId, pp::VarArray args);
+        void HandleTestDirect(int32_t callbackId, pp::VarArray args);
         void DelayedPaintFinished(int32_t result);
         static void* ReplayThreadFunc(void* context);
         int32_t m_DiagPaintDelayMs;
@@ -178,8 +184,9 @@ class MoonlightInstance : public pp::Instance, public pp::MouseLock {
         pp::Compositor m_Compositor;
         pp::CompositorLayer m_CompositorLayer;
         uint32_t m_PictureGeneration;
-        PP_VideoPicture m_NextPicture;
-        bool m_HasNextPicture;
+        std::deque<PP_VideoPicture> m_WaitingPictures;
+        int m_PaintsWithBacklog;
+        bool m_FrontIsDrawn;
         PP_VideoPicture m_CurrentPicture;
         bool m_IsPainting;
         pp::Rect m_PluginRect;
@@ -202,5 +209,12 @@ class MoonlightInstance : public pp::Instance, public pp::MouseLock {
 
         pp::CompletionCallbackFactory<MoonlightInstance> m_CallbackFactory;
 };
+
+#ifdef MOONLIGHT_DIAG
+extern int g_DiagSurface;
+extern int g_DiagPlayerMode;
+extern int g_DiagPacketSize;
+extern int g_DiagSlices;
+#endif
 
 extern MoonlightInstance* g_Instance;

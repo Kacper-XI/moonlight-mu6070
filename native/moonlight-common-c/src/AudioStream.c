@@ -1,6 +1,10 @@
 #include "Limelight-internal.h"
-
+#ifdef LC_CHROME
+#include "../../direct_udp.h"
+static DirectUdpSocket* directRtpSocket = NULL;
+#else
 static SOCKET rtpSocket = INVALID_SOCKET;
+#endif
 
 static LINKED_BLOCKING_QUEUE packetQueue;
 static RTP_AUDIO_QUEUE rtpAudioQueue;
@@ -55,14 +59,26 @@ static void AudioPingThreadProc(void* context) {
             pingCount++;
             AudioPingPayload.sequenceNumber = BE32(pingCount);
 
+#ifdef LC_CHROME
+            if (directUdpSendTo(directRtpSocket, (char*)&AudioPingPayload, sizeof(AudioPingPayload), (struct sockaddr*)&saddr, AddrLen) < 0) {
+                pingFailed = true;
+            }
+#else
             if (sendto(rtpSocket, (char*)&AudioPingPayload, sizeof(AudioPingPayload), 0, (struct sockaddr*)&saddr, AddrLen) < 0) {
                 pingFailed = true;
             }
+#endif
         }
         else {
+#ifdef LC_CHROME
+            if (directUdpSendTo(directRtpSocket, legacyPingData, sizeof(legacyPingData), (struct sockaddr*)&saddr, AddrLen) < 0) {
+                pingFailed = true;
+            }
+#else
             if (sendto(rtpSocket, legacyPingData, sizeof(legacyPingData), 0, (struct sockaddr*)&saddr, AddrLen) < 0) {
                 pingFailed = true;
             }
+#endif
         }
 
         PltSleepMsInterruptible(&udpPingThread, 500);
@@ -98,10 +114,17 @@ int notifyAudioPortNegotiationComplete(void) {
 
     // For GFE 3.22 compatibility, we must start the audio ping thread before the RTSP handshake.
     // It will not reply to our RTSP PLAY request until the audio ping has been received.
+#ifdef LC_CHROME
+    directRtpSocket = directUdpBind(RemoteAddr.ss_family, &LocalAddr, AddrLen, 256 * 1024);
+    if (directRtpSocket == NULL) {
+        return -1;
+    }
+#else
     rtpSocket = bindUdpSocket(RemoteAddr.ss_family, &LocalAddr, AddrLen, 0, SOCK_QOS_TYPE_AUDIO);
     if (rtpSocket == INVALID_SOCKET) {
         return LastSocketFail();
     }
+#endif
 
     pingFailed = false;
 
@@ -131,6 +154,20 @@ static void freePacketList(PLINKED_BLOCKING_QUEUE_ENTRY entry) {
 
 // Tear down the audio stream once we're done with it
 void destroyAudioStream(void) {
+#ifdef LC_CHROME
+    if (directRtpSocket != NULL) {
+        if (pingThreadStarted) {
+            PltInterruptThread(&udpPingThread);
+            directUdpClose(directRtpSocket);
+            PltJoinThread(&udpPingThread);
+            PltCloseThread(&udpPingThread);
+            pingThreadStarted = false;
+        }
+
+        directUdpDestroy(directRtpSocket);
+        directRtpSocket = NULL;
+    }
+#else
     if (rtpSocket != INVALID_SOCKET) {
         if (pingThreadStarted) {
             PltInterruptThread(&udpPingThread);
@@ -141,6 +178,7 @@ void destroyAudioStream(void) {
         closeSocket(rtpSocket);
         rtpSocket = INVALID_SOCKET;
     }
+#endif
 
     PltDestroyCryptoContext(audioDecryptionCtx);
     freePacketList(LbqDestroyLinkedBlockingQueue(&packetQueue));
@@ -247,13 +285,16 @@ static void AudioReceiveThreadProc(void* context) {
     PRTP_PACKET rtp;
     PQUEUED_AUDIO_PACKET packet;
     int queueStatus;
+#ifndef LC_CHROME
     bool useSelect;
-    uint32_t packetsToDrop;
     int waitingForAudioMs;
+#endif
+    uint32_t packetsToDrop;
 
     packet = NULL;
     packetsToDrop = 500 / AudioPacketDuration;
 
+#ifndef LC_CHROME
     if (setNonFatalRecvTimeoutMs(rtpSocket, UDP_RECV_POLL_TIMEOUT_MS) < 0) {
         // SO_RCVTIMEO failed, so use select() to wait
         useSelect = true;
@@ -264,6 +305,7 @@ static void AudioReceiveThreadProc(void* context) {
     }
 
     waitingForAudioMs = 0;
+#endif
     while (!PltIsThreadInterrupted(&receiveThread)) {
         if (packet == NULL) {
             packet = (PQUEUED_AUDIO_PACKET)malloc(sizeof(*packet));
@@ -274,6 +316,21 @@ static void AudioReceiveThreadProc(void* context) {
             }
         }
 
+#ifdef LC_CHROME
+        packet->header.size = directUdpRecvFrom(directRtpSocket, &packet->data[0], MAX_PACKET_SIZE);
+        if (packet->header.size == 0) {
+            // Socket closed cleanly during teardown
+            break;
+        }
+        else if (packet->header.size < 0) {
+            if (PltIsThreadInterrupted(&receiveThread)) {
+                break;
+            }
+            Limelog("Audio Receive: directUdpRecvFrom() failed: %d\n", packet->header.size);
+            ListenerCallbacks.connectionTerminated(packet->header.size);
+            break;
+        }
+#else
         packet->header.size = recvUdpSocket(rtpSocket, &packet->data[0], MAX_PACKET_SIZE, useSelect);
         if (packet->header.size < 0) {
             Limelog("Audio Receive: recvUdpSocket() failed: %d\n", (int)LastSocketError());
@@ -293,6 +350,7 @@ static void AudioReceiveThreadProc(void* context) {
             }
             continue;
         }
+#endif
 
         if (packet->header.size < (int)sizeof(RTP_PACKET)) {
             // Runt packet
@@ -303,7 +361,11 @@ static void AudioReceiveThreadProc(void* context) {
 
         if (!receivedDataFromPeer) {
             receivedDataFromPeer = true;
+#ifdef LC_CHROME
+            Limelog("Received first audio packet\n");
+#else
             Limelog("Received first audio packet after %d ms\n", waitingForAudioMs);
+#endif
 
             if (firstReceiveTime != 0) {
                 packetsToDrop += (uint32_t)(PltGetMillis() - firstReceiveTime) / AudioPacketDuration;
@@ -381,6 +443,7 @@ static void AudioReceiveThreadProc(void* context) {
             }
         }
 
+#ifndef LC_CHROME
         // Audio network drain optimization: burst drain pending audio packets without sleeping
         while (!PltIsThreadInterrupted(&receiveThread)) {
             PQUEUED_AUDIO_PACKET drainPkt = packet;
@@ -449,6 +512,7 @@ static void AudioReceiveThreadProc(void* context) {
                 }
             }
         }
+#endif
     }
     
     if (packet != NULL) {
@@ -481,6 +545,11 @@ void stopAudioStream(void) {
     AudioCallbacks.stop();
 
     PltInterruptThread(&receiveThread);
+#ifdef LC_CHROME
+    if (directRtpSocket != NULL) {
+        directUdpClose(directRtpSocket);
+    }
+#endif
     if ((AudioCallbacks.capabilities & CAPABILITY_DIRECT_SUBMIT) == 0) {        
         // Signal threads waiting on the LBQ
         LbqSignalQueueShutdown(&packetQueue);
@@ -505,6 +574,24 @@ void stopAudioStream(void) {
 // arrive then, and Sunshine ends the session after 10 seconds. The port is open by the time that this
 // gets called, so a new socket works.
 static int replaceFailedSocket(void) {
+#ifdef LC_CHROME
+    int socketError = directUdpGetLastError(directRtpSocket);
+    if (socketError == 0 && !pingFailed) {
+        return 0;
+    }
+
+    Limelog("Replacing the audio socket after error %d\n", socketError);
+    if (pingThreadStarted) {
+        PltInterruptThread(&udpPingThread);
+        directUdpClose(directRtpSocket);
+        PltJoinThread(&udpPingThread);
+        PltCloseThread(&udpPingThread);
+        pingThreadStarted = false;
+    }
+    directUdpDestroy(directRtpSocket);
+    directRtpSocket = NULL;
+    return notifyAudioPortNegotiationComplete();
+#else
     int socketError = 0;
     socklen_t length = sizeof(socketError);
 
@@ -525,6 +612,7 @@ static int replaceFailedSocket(void) {
     closeSocket(rtpSocket);
     rtpSocket = INVALID_SOCKET;
     return notifyAudioPortNegotiationComplete();
+#endif
 }
 
 int startAudioStream(void* audioContext, int arFlags) {
@@ -560,7 +648,9 @@ int startAudioStream(void* audioContext, int arFlags) {
     err = PltCreateThread("AudioRecv", AudioReceiveThreadProc, NULL, &receiveThread);
     if (err != 0) {
         AudioCallbacks.stop();
+#ifndef LC_CHROME
         closeSocket(rtpSocket);
+#endif
         AudioCallbacks.cleanup();
         return err;
     }
@@ -570,9 +660,16 @@ int startAudioStream(void* audioContext, int arFlags) {
         if (err != 0) {
             AudioCallbacks.stop();
             PltInterruptThread(&receiveThread);
+#ifdef LC_CHROME
+            if (directRtpSocket != NULL) {
+                directUdpClose(directRtpSocket);
+            }
+#endif
             PltJoinThread(&receiveThread);
             PltCloseThread(&receiveThread);
+#ifndef LC_CHROME
             closeSocket(rtpSocket);
+#endif
             AudioCallbacks.cleanup();
             return err;
         }
