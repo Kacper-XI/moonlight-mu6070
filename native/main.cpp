@@ -272,11 +272,10 @@ void MoonlightInstance::HandleStartStream(int32_t callbackId, pp::VarArray args)
     m_StreamConfig.bitrate = atoi(args.Get(4).AsString().c_str()); // kilobits per second
     m_StreamConfig.audioConfiguration = AUDIO_CONFIGURATION_STEREO;
     m_StreamConfig.streamingRemotely = STREAM_CFG_AUTO;
-    // Every packet passes through several processes of the TV's browser, which takes it about 0.7 ms of
-    // CPU time. An MU6070 loses 12% of an 80 Mbps burst in packets of the usual size and nothing in
-    // these, although the network splits them up. Streams from outside of the local network are
-    // limited to small ones by moonlight-common-c.
-    m_StreamConfig.packetSize = 5568;
+    // Keep UDP packets inside the standard 1500-byte Wi-Fi/Ethernet MTU (no IPv4 fragmentation).
+    // With DirectUdp + Direct video plane, 1392 B holds 59.9 fps and flat 52 ms lag at 4K60 HEVC
+    // without the IPv4 fragment-loss spikes and 100+ ms stalls seen with 5568 B packets on Wi-Fi.
+    m_StreamConfig.packetSize = 1392;
 #ifdef MOONLIGHT_DIAG
     if (g_DiagPacketSize > 0) {
         m_StreamConfig.packetSize = g_DiagPacketSize;
