@@ -219,7 +219,8 @@ void* MoonlightInstance::ConnectionThreadFunc(void* context) {
     serverInfo.serverInfoAppVersion = me->m_AppVersion.c_str();
     serverInfo.serverInfoGfeVersion = me->m_GfeVersion.c_str();
     serverInfo.rtspSessionUrl = me->m_RtspUrl.c_str();
-    serverInfo.serverCodecModeSupport = SCM_H264;
+    serverInfo.serverCodecModeSupport = (me->m_StreamConfig.supportedVideoFormats & VIDEO_FORMAT_MASK_H265)
+        ? (SCM_H264 | SCM_HEVC) : SCM_H264;
 
     int err = LiStartConnection(&serverInfo, &me->m_StreamConfig,
                                 &MoonlightInstance::s_ClCallbacks,
@@ -286,7 +287,12 @@ void MoonlightInstance::HandleStartStream(int32_t callbackId, pp::VarArray args)
         s_DrCallbacks.capabilities = CAPABILITY_SLICES_PER_FRAME(4);
     }
 #endif
-    m_StreamConfig.supportedVideoFormats = VIDEO_FORMAT_H264;
+    // Auto uses HEVC (H.265) for 4K on Direct (required for 4K60 on MU6070) and H.264 up to 1440p
+    // (lower ~34 ms buffer floor vs ~55-68 ms for HEVC). Standard GL is H.264 only.
+    const std::string codec = args.GetLength() > 13 ? args.Get(13).AsString() : "auto";
+    const bool wantHevc = m_UseVideoPlane &&
+        (codec == "hevc" || (codec == "auto" && (m_StreamConfig.width >= 3840 || m_StreamConfig.height >= 2160)));
+    m_StreamConfig.supportedVideoFormats = wantHevc ? (VIDEO_FORMAT_H265 | VIDEO_FORMAT_H264) : VIDEO_FORMAT_H264;
     // Skip per-packet audio AES-CBC on LAN unless the host explicitly requests it (SdpGenerator
     // still honors host-required encryption automatically).
     m_StreamConfig.encryptionFlags = ENCFLG_NONE;

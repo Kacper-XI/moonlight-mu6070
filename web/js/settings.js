@@ -7,7 +7,7 @@
         { value: '1600x900', label: '900p', mbps: { 30: 8, 60: 15 } },
         { value: '1920x1080', label: '1080p', mbps: { 30: 10, 60: 20 } },
         { value: '2560x1440', label: '1440p', mbps: { 30: 20, 60: 40 }, plane: true },
-        { value: '3840x2160', label: '4K', mbps: { 30: 40, 60: 60 }, plane: true }
+        { value: '3840x2160', label: '4K', mbps: { 30: 30, 60: 40 }, plane: true }
     ];
 
     var values = {
@@ -15,6 +15,7 @@
         fps: 60,
         bitrate: 20,
         renderer: 'plane',
+        codec: 'auto',
         directDefaulted: true,
         lowLatency: true,
         hostAudio: false,
@@ -36,6 +37,7 @@
     function sanitize() {
         // The "Fast" path of 1.1.0 can freeze the TV's browser, and Standard is as fast now
         if (values.renderer !== 'plane') values.renderer = 'gl';
+        if (values.codec !== 'hevc' && values.codec !== 'h264') values.codec = 'auto';
         if (!resolutions().some(function (r) { return r.value === values.resolution; })) {
             values.resolution = '1920x1080';
         }
@@ -64,6 +66,9 @@
         { key: 'renderer', label: 'Video path', presetBitrate: true,
           options: [{ value: 'plane', label: 'Direct' }, { value: 'gl', label: 'Standard' }],
           help: 'Direct uses the TV\u2019s hardware video player for much lower CPU use and supports 1440p and 4K. Moonlight switches back to Standard if unavailable.' },
+        { key: 'codec', label: 'Video codec',
+          options: [{ value: 'auto', label: 'Auto' }, { value: 'hevc', label: 'HEVC (H.265)' }, { value: 'h264', label: 'H.264' }],
+          help: 'Auto uses H.264 up to 1440p (lowest delay) and HEVC for 4K (required for 4K 60 fps on this TV).' },
         { key: 'lowLatency', label: 'Low-delay decoding', options: OFF_ON,
           help: 'Keeps the TV\u2019s decoder from holding frames back. Turns itself off if no picture appears.' },
         { key: 'hostAudio', label: 'Also play sound on the PC', options: OFF_ON, help: '' },

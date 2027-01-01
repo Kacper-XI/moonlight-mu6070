@@ -73,6 +73,7 @@ static double s_LastPacketPts;
 static int32_t s_PlayerError;  // 0: this TV has no supported NaCl player mode
 static int s_PlayerFps = 60;
 static bool s_PlayerDefaultMode = false;
+static bool s_PlayerIsHevc = false;
 
 static pthread_mutex_t s_PlaneMutex = PTHREAD_MUTEX_INITIALIZER;
 static struct {
@@ -82,8 +83,10 @@ static struct {
     bool playing;
     bool buffering;
     bool haveTime;
+    bool haveHostPts;
     int bufferedFrames;
     int framesPushed;
+    uint32_t playBaseHostMs;
     uint64_t playWallMs;
     double playBasePts;
     double lastTime;
@@ -200,8 +203,16 @@ class PlaneMediaEventsListener : public NaClPlayer::MediaEventsListener {
             s_Plane.haveTime = true;
             const double pushedPts = s_LastPacketPts;
             const int pushed = s_Plane.framesPushed;
-            pthread_mutex_unlock(&s_PlaneMutex);
             const double lagMs = (pushedPts - time) * 1000.0;
+            // Gently guard against long-session PC vs TV clock drift without perturbing frame pacing
+            if (s_Plane.playing && s_Plane.haveHostPts) {
+                if (lagMs < 18.0) {
+                    s_Plane.playBasePts += 0.002;
+                } else if (lagMs > 120.0) {
+                    s_Plane.playBasePts -= 0.002;
+                }
+            }
+            pthread_mutex_unlock(&s_PlaneMutex);
             stats::OnPlaneLag(lagMs >= 0.0 ? (int32_t)(lagMs + 0.5) : 0);
 #ifdef MOONLIGHT_DIAG
             MoonlightInstance::ClLogMessage("PlayerDefault: time=%.3f pushedPts=%.3f lag=%.0f ms (pushed %d)",
@@ -263,6 +274,7 @@ class Waiter {
 
 struct PlayerWork {
     bool setup;
+    bool isHevc;
     int width, height, fps;
     Waiter waiter;
 };
@@ -291,9 +303,10 @@ static void DestroyPlayer() {
     s_Player.reset();
 }
 
-static int CreatePlayer(int width, int height, int fps) {
+static int CreatePlayer(int width, int height, int fps, bool isHevc) {
     s_PlayerError = 0;
     s_PlayerFps = fps > 0 ? fps : 60;
+    s_PlayerIsHevc = isHevc;
     s_PlaneESListener.Reset();
 
     pthread_mutex_lock(&s_PlaneMutex);
@@ -303,8 +316,10 @@ static int CreatePlayer(int width, int height, int fps) {
     s_Plane.playing = false;
     s_Plane.buffering = false;
     s_Plane.haveTime = false;
+    s_Plane.haveHostPts = false;
     s_Plane.bufferedFrames = 0;
     s_Plane.framesPushed = 0;
+    s_Plane.playBaseHostMs = 0;
     s_Plane.playWallMs = 0;
     s_Plane.playBasePts = 0.0;
     s_Plane.lastTime = 0.0;
@@ -336,8 +351,12 @@ static int CreatePlayer(int width, int height, int fps) {
     int32_t err = s_PlayerDataSource->AddStream<NaClPlayer::VideoElementaryStream>(
         *s_PlayerStream, s_PlayerDefaultMode ? &s_PlaneESListener : nullptr);
     if (err == NaClPlayer::ErrorCodes::Success) {
-        s_PlayerStream->SetVideoCodecType(NaClPlayer::VIDEOCODEC_TYPE_H264);
-        s_PlayerStream->SetVideoCodecProfile(NaClPlayer::VIDEOCODEC_PROFILE_H264_HIGH);
+        if (isHevc) {
+            s_PlayerStream->SetVideoCodecType(NaClPlayer::VIDEOCODEC_TYPE_H265);
+        } else {
+            s_PlayerStream->SetVideoCodecType(NaClPlayer::VIDEOCODEC_TYPE_H264);
+            s_PlayerStream->SetVideoCodecProfile(NaClPlayer::VIDEOCODEC_PROFILE_H264_HIGH);
+        }
         s_PlayerStream->SetVideoFrameFormat(NaClPlayer::VIDEOFRAME_FORMAT_I420);
         s_PlayerStream->SetVideoFrameSize(NaClPlayer::Size(width, height));
         s_PlayerStream->SetFrameRate(NaClPlayer::Rational(s_PlayerFps, 1));
@@ -351,8 +370,8 @@ static int CreatePlayer(int width, int height, int fps) {
         s_PlayerStartMs = LiGetMillis();
         if (s_PlayerDefaultMode) {
             // In MediaPlayerModeDefault, Play() must be called after OnBufferingComplete().
-            MoonlightInstance::ClLogMessage("Video plane: using default player mode (%dx%d@%d)",
-                                            width, height, s_PlayerFps);
+            MoonlightInstance::ClLogMessage("Video plane: using default player mode (%s %dx%d@%d)",
+                                            isHevc ? "HEVC" : "H.264", width, height, s_PlayerFps);
             return 0;
         }
         err = s_Player->Play();
@@ -370,7 +389,7 @@ static void PlayerThreadCallback(void* userData, int32_t result) {
     PlayerWork* work = (PlayerWork*)userData;
     int err = -1;
     if (result == PP_OK && work->setup) {
-        err = CreatePlayer(work->width, work->height, work->fps);
+        err = CreatePlayer(work->width, work->height, work->fps, work->isHevc);
     }
     if (err != 0) {
         DestroyPlayer();
@@ -378,9 +397,10 @@ static void PlayerThreadCallback(void* userData, int32_t result) {
     work->waiter.Signal(err);
 }
 
-static int RunOnPlayerThread(pp::SimpleThread* thread, bool setup, int width, int height, int fps) {
+static int RunOnPlayerThread(pp::SimpleThread* thread, bool setup, int width, int height, int fps, bool isHevc) {
     PlayerWork work;
     work.setup = setup;
+    work.isHevc = isHevc;
     work.width = width;
     work.height = height;
     work.fps = fps;
@@ -409,13 +429,30 @@ static int SubmitToPlayer(PDECODE_UNIT decodeUnit, unsigned int length) {
         double pktDur = 1.0 / s_PlayerFps;
         pthread_mutex_lock(&s_PlaneMutex);
         if (!s_Plane.playing) {
-            // Samsung's MediaPlayerModeDefault triggers OnBufferingComplete() after 4 frames
-            // regardless of PTS span, and holds any startup PTS offset as permanent latency.
-            // Packing the 4 initial frames 1 ms apart (0..3 ms) eliminates ~47 ms of artificial
-            // startup delay so playback locks at the 2-frame (~34 ms) hardware decoder floor.
-            pts = s_Plane.bufferedFrames * 0.001;
-            pktDur = 0.001;
+            // Samsung's MediaPlayerModeDefault triggers OnBufferingComplete() after 4-6 frames
+            // regardless of PTS span. Spacing initial frames 5 ms apart gives ~15-25 ms of Wi-Fi
+            // jitter absorption without locking in 50+ ms of unnecessary startup latency.
+            pts = s_Plane.bufferedFrames * 0.005;
+            pktDur = 0.005;
             s_Plane.bufferedFrames++;
+        } else if (decodeUnit->presentationTimeMs != 0) {
+            // Stamp frames using the PC's smooth 90 kHz RTP capture timestamps so Wi-Fi arrival
+            // jitter is never baked into presentation times (which would otherwise cause frame
+            // skips and micro-stutters on MediaPlayerModeDefault).
+            if (!s_Plane.haveHostPts) {
+                s_Plane.haveHostPts = true;
+                s_Plane.playBaseHostMs = decodeUnit->presentationTimeMs;
+                s_Plane.playBasePts = s_LastPacketPts + (1.0 / s_PlayerFps);
+            }
+            const int32_t deltaMs = (int32_t)(decodeUnit->presentationTimeMs - s_Plane.playBaseHostMs);
+            if (deltaMs < 0) {
+                // Host encoder restarted and reset its timestamp epoch
+                s_Plane.playBaseHostMs = decodeUnit->presentationTimeMs;
+                s_Plane.playBasePts = s_LastPacketPts + (1.0 / s_PlayerFps);
+                pts = s_Plane.playBasePts;
+            } else {
+                pts = s_Plane.playBasePts + deltaMs / 1000.0;
+            }
         } else {
             pts = s_Plane.playBasePts + (nowMs - s_Plane.playWallMs) / 1000.0;
         }
@@ -930,11 +967,13 @@ int MoonlightInstance::VidDecSetup(int videoFormat, int width, int height, int r
     }
 
     if (g_Instance->m_UseVideoPlane) {
-        if (RunOnPlayerThread(g_Instance->m_PlayerThread, true, width, height, redrawRate) != 0) {
+        const bool isHevc = (videoFormat & VIDEO_FORMAT_MASK_H265) != 0;
+        if (RunOnPlayerThread(g_Instance->m_PlayerThread, true, width, height, redrawRate, isHevc) != 0) {
             FreeDecodeBuffer();
             g_Instance->PostMessage(pp::Var("planeUnsupported: " + std::to_string(s_PlayerError)));
             return -1;
         }
+        g_Instance->PostMessage(pp::Var(std::string("decoderMode: ") + (isHevc ? "HEVC" : "H.264")));
         g_Instance->PostMessage(pp::Var("planeActive"));
         return 0;
     }
@@ -1009,7 +1048,7 @@ int MoonlightInstance::VidDecSetup(int videoFormat, int width, int height, int r
 
 void MoonlightInstance::VidDecCleanup(void) {
     if (g_Instance->m_UseVideoPlane) {
-        RunOnPlayerThread(g_Instance->m_PlayerThread, false, 0, 0, 0);
+        RunOnPlayerThread(g_Instance->m_PlayerThread, false, 0, 0, 0, false);
     } else {
         // Drop what is left of this stream. This also ends the pending GetPicture().
         if (g_Instance->m_VideoDecoder->Reset(pp::BlockUntilComplete()) != PP_OK) {
@@ -1075,7 +1114,7 @@ int MoonlightInstance::VidDecSubmitDecodeUnit(PDECODE_UNIT decodeUnit) {
 
     unsigned int offset = 0;
     for (PLENTRY entry = decodeUnit->bufferList; entry != NULL; entry = entry->next) {
-        if (entry->bufferType == BUFFER_TYPE_SPS) {
+        if (entry->bufferType == BUFFER_TYPE_SPS && !s_PlayerIsHevc) {
             WriteSpsNalu(entry, s_DecodeBuffer, &offset);
         } else {
             memcpy(&s_DecodeBuffer[offset], entry->data, entry->length);

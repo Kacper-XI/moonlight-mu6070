@@ -42,9 +42,9 @@ about 28, the TV itself is busy with something in the background, and opening Mo
 should: hold the power button on the remote until it turns off and on again.
 
 *Low-delay decoding* (on by default) asks the TV's decoder not to hold frames back. It applies to the *Standard* path and turns itself off if no picture
-appears; the MU6070 doesn't have this mode. *Video path* now defaults to *Direct* (Samsung's hardware video plane, using `MediaPlayerModeLowLatency` when available or `MediaPlayerModeDefault` on 2017 MU6070 sets). Direct cuts TV CPU usage dramatically and avoids browser compositor slowdowns. The default remains 1080p60, with 1440p60 and 4K60 selectable for the TV's 4K panel. Moonlight automatically falls back to *Standard* if the TV lacks Samsung's NaCl MediaPlayer.
+appears; the MU6070 doesn't have this mode. *Video path* now defaults to *Direct* (Samsung's hardware video plane, using `MediaPlayerModeLowLatency` when available or `MediaPlayerModeDefault` on 2017 MU6070 sets). Direct cuts TV CPU usage dramatically and avoids browser compositor slowdowns. The default remains 1080p60. Version 1.2.5 adds hardware HEVC (H.265) support and an *Auto* codec option on the Direct path. Moonlight automatically falls back to *Standard* if the TV lacks Samsung's NaCl MediaPlayer.
 
-Measured on an MU6070: Direct uses ~7–11% TV CPU with ~34 ms buffer lag (a 2-frame hardware decoder floor), down from ~55 ms in 1.2.3 and ~80 ms on Standard GL.
+Measured on an MU6070: Direct H.264 uses ~7–11% TV CPU with ~34 ms buffer lag (a 2-frame hardware decoder floor), down from ~55 ms in 1.2.3 and ~80 ms on Standard GL. *Auto* uses H.264 up to 1440p (~34 ms lag) and HEVC for 4K, unlocking true hardware 4K 60 fps on the MU6070, whose H.264 decoder tops out at 4K 30 fps. Measured 4K 60 fps HEVC: 60.0 fps, 0 lost frames, ~47–68 ms lag.
 
 ## Certificates
 

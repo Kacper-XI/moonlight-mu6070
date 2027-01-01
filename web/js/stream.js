@@ -55,7 +55,7 @@
             lines.push('Decoder    ' + s.decoded.toFixed(1) + ' fps, ' + s.decodeMs.toFixed(1) + ' ms, ' + current.decoderMode);
             lines.push('Shown      ' + s.rendered.toFixed(1) + ' fps, ' + s.paintMs.toFixed(1) + ' ms, ' + s.skipped + ' skipped');
         } else if (typeof s.planeLagMs === 'number' && s.planeLagMs >= 0) {
-            lines.push('Player     ' + s.planeLagMs + ' ms buffer');
+            lines.push('Player     ' + s.planeLagMs + ' ms buffer' + (current.decoderMode ? ', ' + current.decoderMode : ''));
         }
         lines.push('PC encode  ' + (s.hostMs ? s.hostMs.toFixed(1) + ' ms' : 'n/a'));
         lines.push('Network    ' + (s.rtt >= 0 ? s.rtt + ' ms round trip, ' : '') + s.assemblyMs.toFixed(1) + ' ms per frame');
@@ -413,13 +413,15 @@
             }
             session.native = true;
             session.nativeStart = Date.now();
-            ML.native.call('startRequest', [
+            var startArgs = [
                 host.address, String(session.width), String(session.height), String(session.fps),
                 String(settings.bitrate * 1000), key, String(keyId[0]),
                 settings.mouse === 'locked' ? '1' : '0',
                 host.appVersion, host.gfeVersion, sessionUrl, session.renderer,
                 session.lowLatency ? '1' : '0'
-            ]);
+            ];
+            if (settings.codec && settings.codec !== 'auto') startArgs.push(settings.codec);
+            ML.native.call('startRequest', startArgs);
         }, function (error) {
             if (!session.stopping) {
                 session.error = error && error.message ? error.message : 'The PC didn\u2019t answer the request to start the app.';
